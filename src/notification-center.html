@@ -103,6 +103,8 @@ body {
   font-size: 12px; color: #5F5E5A; line-height: 18px; height: 18px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px;
 }
+/* 群聊发言人昵称：特殊色，让「谁说的」一眼可辨 */
+.conv .last .sender-nick { color: #7C3AED; font-weight: 600; }
 .conv .count {
   background: #E8453C; color: #fff; font-size: 11px; font-weight: 600;
   border-radius: 10px; min-width: 18px; height: 18px; padding: 0 5px;
@@ -289,6 +291,7 @@ body.nc-hide-content .conv .last { visibility: hidden; }
       el: el,
       fresh: true,              // 新建行：渲染后要把列表滚回顶部，保证最新会话可见
       avatar: '\u0000',         // 哨兵：保证首帧一定会写一次
+      lastSig: '\u0000',        // 哨兵：内容/发言人签名，变化才重写 .last（避免每次重排）
       parts: {
         av: el.querySelector('.avatar'),
         fb: el.querySelector('.afb'),
@@ -328,7 +331,17 @@ body.nc-hide-content .conv .last { visibility: hidden; }
 
     var last = String(it.last || '')
     if (last.length > 40) last = last.slice(0, 40) + '...'
-    setText(p.last, last)
+    // 群聊：在内容前显示「发言人：」，发言人用特殊色（需求：群消息要能看出是谁说的）
+    var nick = it.isGroup ? String(it.senderNick || '') : ''
+    var lastSig = nick + '\u0001' + last
+    if (rec.lastSig !== lastSig) {
+      rec.lastSig = lastSig
+      if (nick) {
+        p.last.innerHTML = '<span class="sender-nick">' + escapeHtml(nick) + '</span>：' + escapeHtml(last)
+      } else if (p.last.textContent !== last) {
+        p.last.textContent = last
+      }
+    }
 
     var c = it.count || 0
     var cs = c > 99 ? '99+' : (c > 0 ? String(c) : '')
