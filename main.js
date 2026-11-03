@@ -2642,8 +2642,12 @@ function handleBrowserMessage(ws, msg) {
     case 'ACTIVE_CONVERSATION':
       if (notificationCenter) {
         const cid = (msg.payload && msg.payload.conversationId) ? msg.payload.conversationId : null
-        notificationCenter.setActiveConversation(cid)
-        console.log('[WS] Active conversation:', cid)
+        // pageActive：网页自己上报的「页面是否被用户看着」（false = 已切到别的应用/最小化）。
+        // 这是「打开着该会话就不弹」的权威信号，比主进程 isFocused() 可靠
+        // （浏览器访问网页、窗口被遮挡时 isFocused 会失真）。缺省为 null = 老网页端，退回旧判断。
+        const pageActive = (msg.payload && typeof msg.payload.pageActive === 'boolean') ? msg.payload.pageActive : null
+        notificationCenter.setActiveConversation(cid, pageActive)
+        console.log('[WS] Active conversation:', cid, '| pageActive=', pageActive)
       }
       break
 
