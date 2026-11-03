@@ -203,6 +203,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTitlebarUser: (callback) => ipcRenderer.on('titlebar-user', (_, data) => callback(data)),
   /** 接收主进程转发的桌面标题栏快捷操作（网页侧 desktop-notifier.ts 需注册处理） */
   onQuickAction: (callback) => ipcRenderer.on('quick-action', (_, action) => callback(action)),
+  /**
+   * 订阅「主窗口是否真的有焦点」（布尔值）。
+   * ⚠️ 网页自己的 `document.hasFocus()` 在 Electron 壳里不可靠（被遮挡但仍是活动窗口时返回 true），
+   * 「失焦不该自动标已读」这类判断必须以主进程 `win.on('focus'/'blur')` 为准。
+   */
+  onWindowFocus: (callback) => ipcRenderer.on('window-focus', (_, focused) => callback(focused)),
 
   // ─── Workbench window ─────────────────────────
   /** 加载工作台任务数据 */

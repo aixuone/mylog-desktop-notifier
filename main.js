@@ -2157,6 +2157,29 @@ function openMainPage() {
   // 主页面显隐快捷键（默认 Ctrl/⌘+Shift+M，可在「设置-通用」中自定义，修改后即时生效）
   registerMainPageHotkey()
 
+  // ── 主窗口焦点上报（权威） ──
+  // 网页侧要判断「用户是否真的在看」（失焦不自动标已读、失焦要弹提醒），
+  // 但渲染进程的 document.hasFocus() 在 Electron 里不可靠：窗口被别的应用遮挡
+  // 而仍是活动窗口时它返回 true ⇒ 误判成"在看"，消息被错误地自动已读。
+  // 只有主进程的 win.isFocused() / focus·blur 事件才是权威信号，统一转发给网页。
+  try {
+    const sendWindowFocus = (focused) => {
+      try {
+        if (mainPageWindow && !mainPageWindow.isDestroyed()) {
+          mainPageWindow.webContents.send('window-focus', focused)
+        }
+      } catch (e) { /* noop */ }
+    }
+    mainPageWindow.on('focus', () => sendWindowFocus(true))
+    mainPageWindow.on('blur', () => sendWindowFocus(false))
+    // 页面每次加载完成补发一次当前状态（网页订阅时才知道初始值）
+    mainPageWindow.webContents.on('did-finish-load', () => {
+      try { sendWindowFocus(mainPageWindow.isFocused()) } catch (e) { /* noop */ }
+    })
+  } catch (e) {
+    console.warn('[Focus] 主窗口焦点上报注册失败:', e && e.message)
+  }
+
   mainPageWindow.on('closed', () => {
     mainPageWindow = null
     try { globalShortcut.unregister(mainPageHotkeyAccel) } catch (e) {}
