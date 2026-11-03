@@ -406,7 +406,13 @@ function makeWebPrefs() {
 // 可信来源：官方域名 / 本地回环 / 本机内置页面(file://，仅我们自己的 UI)。
 // 仅对可信来源放行一组"安全"Web API；危险权限(camera 等)即便可信也默认拒绝。
 var TRUSTED_RE = /^https?:\/\/(?:[^\/]+\.)?tygps\.com|^https?:\/\/(localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)|^file:\/\//i
-var SAFE_PERMISSIONS = ['media', 'display-capture', 'fullscreen', 'clipboard-read', 'clipboard-write', 'pointerLock', 'notifications', 'geolocation']
+// ★ 剪贴板【写】权限在 Electron 里的真实名称是 'clipboard-sanitized-write'（见 electron.d.ts
+// 里 setPermissionCheckHandler 的 permission 联合类型），**不是** 'clipboard-write'。
+// 之前只写了 'clipboard-write'，导致 permissionAllowed 永远匹配不上 → 渲染进程
+// navigator.clipboard.write 被 Chromium 直接拒绝，报
+// NotAllowedError: Failed to execute 'write' on 'Clipboard': Write permission denied（复制图片失败）。
+// 两个名字都保留：新版本用 sanitized-write，旧名仅作历史兼容（多一项对诊断页无副作用）。
+var SAFE_PERMISSIONS = ['media', 'display-capture', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'clipboard-write', 'pointerLock', 'notifications', 'geolocation']
 function permissionAllowed(url, permission) {
   return TRUSTED_RE.test(url || '') && SAFE_PERMISSIONS.indexOf(permission) !== -1
 }
