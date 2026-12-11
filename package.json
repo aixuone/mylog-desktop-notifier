@@ -27,7 +27,11 @@
     "copyright": "Copyright (c) 2026 tianyuan",
     "asar": true,
     "asarUnpack": [
-      "assets/**/*"
+      "assets/**/*",
+      "node_modules/node-screenshots/**",
+      "node_modules/node-screenshots-win32-x64-msvc/**",
+      "node_modules/node-screenshots-darwin-*/**",
+      "node_modules/node-screenshots-linux-*/**"
     ],
     "directories": {
       "output": "dist-installer-new"
@@ -101,6 +105,7 @@
     }
   },
   "dependencies": {
+    "electron-screenshots": "^0.6.2",
     "pinyin-pro": "^3.29.1",
     "solarlunar": "^3.1.0",
     "ws": "8.18.0"

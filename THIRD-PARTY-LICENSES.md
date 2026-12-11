@@ -5,7 +5,7 @@
 
 ---
 
-## 一、随应用打包的 npm 依赖（均为 MIT 系许可，可商用）
+## 一、随应用打包的 npm 依赖（均为 MIT / Apache-2.0 等宽松许可，可商用）
 
 | 组件 | 版本 | 许可 | 用途 |
 |---|---|---|---|
@@ -13,6 +13,12 @@
 | solarlunar | 3.x | MIT | 农历换算 |
 | ws | 8.18.0 | MIT | 本地 WebSocket 通道 |
 | Electron | 32.3.3 | MIT | 桌面应用框架 |
+| electron-screenshots | 0.6.2 | MIT | 快捷键截图插件（来源 https://github.com/nashaofu/screenshots） |
+| react-screenshots | 0.6.1 | MIT | 截图插件渲染层（同上仓库） |
+| react | 19.3.1 | MIT | react-screenshots 运行时依赖（React 核心） |
+| react-dom | 19.3.1 | MIT | react-screenshots 运行时依赖（DOM 渲染器） |
+| scheduler | 0.28.0 | MIT | react-dom 运行时依赖（调度器） |
+| node-screenshots | 0.2.8 | Apache-2.0 | 截图原生模块（来源 https://github.com/nashaofu/node-screenshots）。**注**：该包 `package.json` 声明 Apache-2.0，但随包 `LICENSE` 正文为 MIT（`Copyright (c) 2020 N-API for Rust`），上游元数据自相矛盾；两者均为宽松许可，合规不受影响，此处按 `package.json`/npm 元数据记 Apache-2.0 |
 
 ## 二、明确未使用的收费组件
 
