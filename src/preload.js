@@ -163,6 +163,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloadFile: (url, fileName) => ipcRenderer.invoke('downloads:trigger-url', { url, fileName }),
   /** 用系统默认程序打开已下载文件 */
   downloadsOpen: (id) => ipcRenderer.invoke('downloads:open', id),
+  /** 下载完成后用系统默认程序打开（未下载则先下载）：网页点文件气泡「一次点击=下载+打开」 */
+  downloadsOpenWhenComplete: (id) => ipcRenderer.invoke('downloads:open-when-complete', id),
   /** 打开文件所在目录并选中该文件 */
   downloadsOpenFolder: (id) => ipcRenderer.invoke('downloads:open-folder', id),
   /** 用系统默认浏览器打开原始 URL 重新下载 */
