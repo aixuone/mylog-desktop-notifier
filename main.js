@@ -19,6 +19,7 @@ const workbenchStore = require('./lib/workbenchStore')
 const { createRingtoneResolver } = require('./lib/ringtoneResolver')
 const { createNotificationCenter } = require('./lib/notificationCenter')
 const appLog = require('./lib/appLog')
+const { evaluateUnreadProbe } = require('./lib/emailUnreadProbe')
 
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
@@ -94,6 +95,12 @@ let workbenchWindow = null     // 个人工作台窗口单例
 let downloadsWindow = null     // 下载中心面板窗口单例
 let boardOverlayWindow = null  // 画板「真·OS 全屏」透明覆盖窗口单例
 let emailWindow = null         // 邮箱窗口单例
+// 邮箱「新邮件」轮询状态（详见 docs/pm/W3-邮件桌面通知.md）
+let emailUnread = 0            // 邮箱窗口解析出的未读邮件数（0=无/未知），并入托盘未读
+let emailUnreadSeen = null     // 上次观测到的未读数（null=尚未建立基线，首次观测不通知）
+let emailNotifiedUnread = 0    // 已通知到的未读数（同一/更低未读数不重复轰炸）
+let emailUnreadTimer = null    // 轮询定时器
+let emailPollInFlight = false  // 防止慢查询导致轮询重叠
 let lastSharedScreen = null    // 共享源（选源窗口路径，优先级高）：{ type:'screen'|'window', displayId, name }
 let shimShareSource = null     // 共享源（shim 路径：SDK 实际共享的那个源，桌面端的主路径）
 // 本机（桌面端）当前是否真的在共享屏幕。
@@ -322,7 +329,7 @@ function endRingingState() {
 function deriveTrayState() {
   // Priority: ringing > unread(IM+邮件) > default/gray
   if (isRinging) return 'ringing'  // Don't auto-override ringing
-  if (unreadCount > 0) return 'unread'
+  if (unreadCount > 0 || emailUnread > 0) return 'unread'
   return hasConnectedClients() ? 'default' : 'gray'
 }
 
@@ -1070,14 +1077,34 @@ function updateUnreadCount(count) {
 function updateTrayTooltip() {
   if (!tray) return
   const onlineCount = Array.from(connectedClients.values()).filter(u => u.connected).length
+  // 未读文案：IM 与邮件分开计数（历史 bug：注释写"邮件未读也在这里"，实际只读了 IM）
+  const parts = []
+  if (unreadCount > 0) parts.push(`${unreadCount} 条未读`)
+  if (emailUnread > 0) parts.push(`邮件 ${emailUnread} 封未读`)
+  const unreadTxt = parts.length ? ` | ${parts.join(' | ')}` : ''
   if (onlineCount > 0) {
     const names = Array.from(connectedClients.values())
       .filter(u => u.connected)
       .map(u => u.userName || u.userId)
       .join(', ')
-    tray.setToolTip(`e日志-通知助手 | ${onlineCount} 人在线${unreadCount > 0 ? ` | ${unreadCount} 条未读` : ''}`)
+    tray.setToolTip(`e日志-通知助手 | ${onlineCount} 人在线${unreadTxt}`)
   } else {
-    tray.setToolTip(`e日志-通知助手 | 未连接${unreadCount > 0 ? ` | ${unreadCount} 条未读` : ''}`)
+    tray.setToolTip(`e日志-通知助手 | 未连接${unreadTxt}`)
+  }
+}
+
+// 邮件未读数变化 → 刷新托盘图标/提示（不重复轰炸通知；通知逻辑见 pollEmailUnread）
+function applyEmailUnread(count) {
+  const c = Math.max(0, Number(count) || 0)
+  const changed = (c !== emailUnread)
+  emailUnread = c
+  if (changed) {
+    // 托盘图标：邮件未读也要能显示"未读"状态（ringing 优先级最高，不覆盖）
+    if (trayIconState !== 'ringing') {
+      if (emailUnread > 0 || unreadCount > 0) setTrayState('unread')
+      else if (trayIconState === 'unread') setTrayState(deriveTrayState())
+    }
+    updateTrayTooltip()
   }
 }
 
@@ -3711,6 +3738,112 @@ async function restoreEmailSession() {
   } catch (e) { console.error('[Mail] restoreEmailSession failed:', e) }
 }
 
+// ─── 邮箱「新邮件 → 桌面通知」 ───────────────────────────────
+// 背景：邮箱窗口是 sandbox:true + 无 preload 的外链壳（加载阿里企业邮箱网页版），
+//   原本没有任何未读抓取/通知逻辑（托盘注释却写"邮件未读也在这里"，实现从未接入）。
+// 方案（已实测）：主进程 webContents.executeJavaScript 在 sandbox:true 下依然可用，
+//   因此不需要加 preload 即可读到页面内未读数 —— 每 20s 轮询一次，优先读标题、
+//   标题无数字时回退扫 DOM 未读角标；未读数增长即弹原生桌面通知，点击聚焦邮箱窗。
+// 详见 docs/pm/W3-邮件桌面通知.md
+const EMAIL_POLL_MS = 20000
+
+// 注入到邮箱页面的只读探针：**只读页面标题**，交给纯函数 evaluateUnreadProbe 解析
+// （见 lib/emailUnreadProbe.js）。返回：>=0 的明确未读数，或 null（不可信 → 调用方不得通知）。
+// ★ 保守模式（终验第 4 轮）：DOM 嗅探路径**已整体移除**——其三处误报（DOM 位数不对称 /
+//   「总·全部未读」语义 / 跨文件夹取 max）无法用正则收敛，且「无法可靠区分是哪个文件夹」
+//   是**根本性**缺陷（连单个 `unread-draft` 也会被当成收件箱未读）。按「宁可漏报，绝不误报」，
+//   本探针**只信标题**。功能的**边界**即：未读数**只能从标题获取**；标题不含未读数 → 返回 null → 不通知。
+// 只读取 title，不修改页面、不接触登录态，注入风险极低。
+const EMAIL_UNREAD_PROBE = `(() => {
+  try {
+    const title = document.title || '';
+    return (${evaluateUnreadProbe.toString()})({ title: title });
+  } catch (e) { return null; }
+})()`
+
+// 首次探测的 setTimeout 句柄：必须随 stopEmailUnreadWatch 一起清理，否则每次
+// did-finish-load 都会累积一个悬挂定时器（修复 C3）。
+let emailUnreadKickoffTimer = null
+
+function stopEmailUnreadWatch() {
+  if (emailUnreadTimer) { clearInterval(emailUnreadTimer); emailUnreadTimer = null }
+  if (emailUnreadKickoffTimer) { clearTimeout(emailUnreadKickoffTimer); emailUnreadKickoffTimer = null }
+}
+
+function startEmailUnreadWatch() {
+  stopEmailUnreadWatch()
+  emailUnreadTimer = setInterval(() => { pollEmailUnread() }, EMAIL_POLL_MS)
+  if (emailUnreadTimer.unref) emailUnreadTimer.unref()
+  // 首次稍延迟探测（等页面/SDK 就绪），建立基线不再弹通知
+  emailUnreadKickoffTimer = setTimeout(() => { emailUnreadKickoffTimer = null; pollEmailUnread() }, 6000)
+}
+
+async function pollEmailUnread() {
+  if (emailPollInFlight) return
+  if (!emailWindow || emailWindow.isDestroyed()) { stopEmailUnreadWatch(); applyEmailUnread(0); return }
+  const wc = emailWindow.webContents
+  emailPollInFlight = true
+  try {
+    const raw = await wc.executeJavaScript(EMAIL_UNREAD_PROBE, true)
+    // 探针约定：>=0 的整数 = 明确读数；null/undefined/NaN = 不可信（页面未就绪/登录页/无未读标记）
+    // 原则「宁可漏报，绝不误报」：不可信时**不更新任何状态、不触发通知**，等下一轮。
+    if (raw === null || raw === undefined || raw === '' || !isFinite(Number(raw))) {
+      console.log('[Mail] unread probe: 未取得可信未读数（跳过本轮，不通知）')
+      return
+    }
+    const count = Math.max(0, Math.floor(Number(raw)))
+    // 基线：第一次观测只记录，不通知（避免把历史未读当成"新邮件"轰炸）
+    if (emailUnreadSeen === null) {
+      emailUnreadSeen = count
+      emailNotifiedUnread = count
+      applyEmailUnread(count)
+      console.log('[Mail] unread baseline =', count)
+      return
+    }
+    emailUnreadSeen = count
+    applyEmailUnread(count)
+    // 仅在未读数「超过已通知水位」时通知一次，同一未读数不重复轰炸
+    if (count > emailNotifiedUnread) {
+      const delta = count - emailNotifiedUnread
+      emailNotifiedUnread = count
+      notifyNewMail(count, delta)
+    } else if (count < emailNotifiedUnread) {
+      // 未读被读掉：把水位下调，下次真正的新邮件仍能触发
+      emailNotifiedUnread = count
+    }
+  } catch (e) {
+    // executeJavaScript 失败（页面未就绪/上下文切换）不致命，下轮重试
+    console.log('[Mail] poll unread failed:', (e && e.message) || e)
+  } finally {
+    emailPollInFlight = false
+  }
+}
+
+// 新邮件桌面通知：点击即把邮箱窗口唤起/置前；复用原生 Notification（与应用内其它通知一致）
+function notifyNewMail(total, delta) {
+  try {
+    if (!(Notification.isSupported && Notification.isSupported())) return
+    const n = new Notification({
+      title: '📧 新邮件',
+      body: delta > 1 ? `收到 ${delta} 封新邮件（共 ${total} 封未读）` : `收到 1 封新邮件（共 ${total} 封未读）`,
+      silent: false,
+    })
+    n.on('click', () => {
+      try {
+        if (emailWindow && !emailWindow.isDestroyed()) {
+          if (emailWindow.isMinimized()) emailWindow.restore()
+          emailWindow.show()
+          emailWindow.focus()
+        } else {
+          openEmailWindow()
+        }
+      } catch (e) {}
+    })
+    n.show()
+    console.log('[Mail] new-mail notification | total=', total, '| delta=', delta)
+  } catch (e) { console.log('[Mail] notify failed:', (e && e.message) || e) }
+}
+
 function openEmailWindow() {
   if (emailWindow && !emailWindow.isDestroyed()) {
     if (emailWindow.isVisible()) emailWindow.focus()
@@ -3737,6 +3870,12 @@ function openEmailWindow() {
   } else {
     emailWindow.loadURL('https://qiye.aliyun.com/alimail/auth/login')
   }
+  // 新邮件轮询：窗口创建即重置基线（避免复用旧未读数误报），页面就绪后开始
+  emailUnreadSeen = null
+  emailNotifiedUnread = 0
+  emailWindow.webContents.on('did-finish-load', () => { startEmailUnreadWatch() })
+  // 页面内跳转（登录后进入邮箱主页）不重新触发 did-finish-load 时，也兜底起一次轮询
+  emailWindow.webContents.on('did-navigate-in-page', () => { if (!emailUnreadTimer) startEmailUnreadWatch() })
   // 页面内新开窗口 / 跳转统一交给系统默认浏览器，避免在主窗口内嵌外部站点
   emailWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
@@ -3760,7 +3899,14 @@ function openEmailWindow() {
   })
   // 隐藏（关窗）时把当前 SSO 会话落盘，确保下次/重启后能续登
   emailWindow.on('hide', () => { saveEmailSession() })
-  emailWindow.on('closed', () => { emailWindow = null })
+  emailWindow.on('closed', () => {
+    emailWindow = null
+    // 窗口真关闭：停止轮询并清零邮件未读（避免托盘残留一个永远不更新的未读数）
+    stopEmailUnreadWatch()
+    emailUnreadSeen = null
+    emailNotifiedUnread = 0
+    applyEmailUnread(0)
+  })
 }
 
 // 网页侧边栏「邮箱」入口 → 打开固定地址邮箱窗口
