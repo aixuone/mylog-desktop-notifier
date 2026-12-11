@@ -19,6 +19,7 @@ const workbenchStore = require('./lib/workbenchStore')
 const { createRingtoneResolver } = require('./lib/ringtoneResolver')
 const { createNotificationCenter } = require('./lib/notificationCenter')
 const appLog = require('./lib/appLog')
+const screenshot = require('./lib/screenshot')
 
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
@@ -1790,6 +1791,18 @@ app.whenReady().then(() => {
     // 工作台数据预载（功能入口已移除，仅保留数据层以备后续复用）
     workbenchStore.load()
 
+    // ── 快捷键截图（todo rEupCp）──────────────────────
+    // 默认 Ctrl/⌘+Shift+A 触发全屏框选截图；被占用时自动回退候选键并记日志。
+    try {
+      const scRes = screenshot.init({
+        hotkey: (settingsStore.get() && settingsStore.get().screenshotHotkey) || '',
+        log: (m) => { try { console.log(m) } catch (e) {} },
+      })
+      if (scRes && scRes.ok) console.log('[Screenshot] Ready | hotkey=' + scRes.accel)
+      else console.warn('[Screenshot] 未启用（' + (scRes && scRes.reason) + '）')
+    } catch (e) { console.warn('[Screenshot] 初始化异常:', e && e.message) }
+    // ─────────────────────────────────────────────
+
     // 首开提速①：提前预热到主页的 DNS/TCP/TLS（省去渲染进程发起首个请求时的建连 RTT）
     try {
       const preUrl = (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
@@ -1840,6 +1853,8 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuitting = true
+  // 注销截图全局快捷键 + 关闭复用中的截图窗口，避免残留（todo rEupCp）
+  try { screenshot.dispose() } catch (e) {}
   // 退出前把邮箱 SSO 会话落盘（关窗时已存过，这里兜底确保最新）
   saveEmailSession()
   stopStaleCleanup()
