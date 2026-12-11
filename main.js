@@ -21,6 +21,8 @@ const { createNotificationCenter } = require('./lib/notificationCenter')
 const appLog = require('./lib/appLog')
 const { evaluateUnreadProbe } = require('./lib/emailUnreadProbe')
 const screenshot = require('./lib/screenshot')
+// 「下载完成后再打开」的等待逻辑（超时兜底 + 竞态轮询），纯逻辑便于单测（见 scripts/verify-open-when-complete.js）
+const { createOpenWhenComplete } = require('./lib/openWhenComplete')
 
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
@@ -3500,8 +3502,10 @@ ipcMain.on('titlebar:menu', (e, key) => {
 // ─── Downloads window (下载中心：任务列表 + 打开文件/所在目录) ──────
 // will-download 处理：落盘到用户下载目录 + 记录任务 + 广播进度/状态
 // 注意 fs/path 已在文件顶部 require（这里可直接使用）
-// 网页通过 downloads:trigger-url 发起的下载：URL → web 指定文件名 的临时映射，
-// will-download 命中后取一次即删。网页侧知道真实文件名（COS 签名 URL 路径里没有）。
+// 网页通过 downloads:trigger-url 发起的下载：URL → { fileName, downloadId } 的临时映射，
+// will-download 命中后取一次即删。网页侧知道真实文件名（COS 签名 URL 路径里没有）；
+// downloadId 是发起时**预分配**的下载记录 id，随 trigger-url 返回值交给网页，
+// 供其下载完成后调 downloads:open / downloads:open-when-complete 打开本地文件。
 const pendingDownloadNames = new Map()
 function sanitizeDlName(n) {
   return String(n || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').trim()
@@ -3519,9 +3523,16 @@ function handleWillDownload(event, item) {
   try { if (!fs.existsSync(downDir)) fs.mkdirSync(downDir, { recursive: true }) } catch (e) {}
   // 同名文件自动加序号 (1)/(2)…，避免覆盖已有文件
   let name = item.getFilename() || 'download'
+  // 网页触发的下载会在 pendingDownloadNames 里登记 { fileName, downloadId }（取一次即删）。
+  // downloadId 是网页发起时预分配的记录 id，这里复用同一个 id，保证网页拿到的 id == 真实记录 id。
+  let preId = ''
   try {
     const hint = pendingDownloadNames.get(item.getURL())
-    if (hint) { pendingDownloadNames.delete(item.getURL()); name = hint }
+    if (hint) {
+      pendingDownloadNames.delete(item.getURL())
+      if (hint.fileName) name = hint.fileName
+      if (hint.downloadId) preId = hint.downloadId
+    }
   } catch (e) {}
   const extIdx = name.lastIndexOf('.')
   const base = extIdx > 0 ? name.slice(0, extIdx) : name
@@ -3531,7 +3542,7 @@ function handleWillDownload(event, item) {
   item.setSavePath(target)
 
   const rec = {
-    id: 'dl-' + (++downloadSeq),
+    id: preId || ('dl-' + (++downloadSeq)),
     filename: path.basename(target),
     savePath: target,
     url: item.getURL() || '',
@@ -3985,22 +3996,31 @@ ipcMain.handle('downloads:list', () => {
 })
 // 网页主动触发的下载（聊天文件等）：主窗口 downloadURL → will-download → 下载中心。
 // 与 <a target=_blank> 的区别：不经过窗口打开拦截（不会误开浏览器），且可携带 web 端真实文件名。
+//
+// 返回值契约（2026-12-10 起，rmHfkG「聊天文件打开本地文件」）：
+//   · 成功 → { ok: true, id }：id 为**预分配**的下载记录 id，网页可用它调 downloads:open /
+//            downloads:open-when-complete 打开刚下载/已存在的本地文件。
+//   · 失败 → false：与旧契约一致（无效地址 / 主窗口不可用），保证老网页的 `typeof === boolean` 判定不误判成功。
+//   ⚠️ 老版本壳仍返回 boolean（true/false）——网页侧必须兼容两种返回（见 fileDownload.ts / openLocalFile.ts）。
 ipcMain.handle('downloads:trigger-url', (e, payload) => {
   try {
     const url = payload && payload.url
     if (!url || !/^https?:/i.test(url)) return false
     if (!mainPageWindow || mainPageWindow.isDestroyed()) return false
     if (pendingDownloadNames.size > 50) pendingDownloadNames.clear() // 防泄漏：只认最近发起的一批
-    pendingDownloadNames.set(url, sanitizeDlName(payload.fileName) || undefined)
+    // 预分配记录 id：will-download 命中时复用同一 id，网页据返回值即可定位记录。
+    const id = 'dl-' + (++downloadSeq)
+    pendingDownloadNames.set(url, { fileName: sanitizeDlName(payload.fileName) || undefined, downloadId: id })
     mainPageWindow.webContents.downloadURL(url)
-    return true
+    return { ok: true, id }
   } catch (err) { console.warn('[Download] trigger-url 失败:', err && err.message); return false }
 })
 ipcMain.handle('downloads:current-user', () => ({
   userId: (currentUser && currentUser.userId) || '',
   userName: (currentUser && currentUser.userName) || '',
 }))
-ipcMain.handle('downloads:open', (e, id) => {
+// 用系统默认程序打开某条下载记录对应的本地文件（downloads:open / open-when-complete 共用）。
+function openDownloadRecord(id) {
   const d = downloads.find(x => x.id === id)
   if (!d) return { ok: false, reason: '下载记录不存在' }
   if (!d.savePath || !fs.existsSync(d.savePath)) {
@@ -4013,7 +4033,25 @@ ipcMain.handle('downloads:open', (e, id) => {
       .then(err => err ? { ok: false, reason: err } : { ok: true })
       .catch(e2 => ({ ok: false, reason: String((e2 && e2.message) || e2) }))
   } catch (e2) { return { ok: false, reason: String((e2 && e2.message) || e2) } }
+}
+ipcMain.handle('downloads:open', (e, id) => openDownloadRecord(id))
+// 「下载完成后再打开」：点聊天文件气泡一次即成 —— 未下载先下载，落地后再用默认程序打开。
+//   · 记录尚未建（竞态）→ **轮询等待**记录出现（≤ recordAppearTimeoutMs≈2s），仍无才报「下载记录不存在」
+//   · 已完成 → 立即打开
+//   · 进行中 → 挂 done/updated 监听，完成即打开；中断/取消则失败
+//   · 失败/取消态 → 直接失败
+// 返回 Promise，网页 await 即可拿到最终结果。**加超时兜底**（见 lib/openWhenComplete.js）：
+//   · 无进展(stallTimeoutMs≈45s) / 总时长达标(totalTimeoutMs≈10min) → 返回 { ok:false, stillDownloading:true }
+//     —— **不报失败**：大文件可能只是慢，报失败不准确；让网页提示「下载进行中，可在下载中心查看」。
+//   · 超时路径会清理 done/updated 监听与全部定时器，避免泄漏。
+// 实现抽到 lib/openWhenComplete.js（纯逻辑 + 依赖注入），可被 scripts/verify-open-when-complete.js 单测。
+const openWhenComplete = createOpenWhenComplete({
+  findRecord: (id) => downloads.find(x => x.id === id),
+  openRecord: (id) => openDownloadRecord(id),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (t) => clearTimeout(t),
 })
+ipcMain.handle('downloads:open-when-complete', (e, id) => openWhenComplete(id))
 ipcMain.handle('downloads:open-folder', (e, id) => {
   const d = downloads.find(x => x.id === id)
   if (!d) return { ok: false, reason: '下载记录不存在' }
