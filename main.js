@@ -2064,12 +2064,21 @@ function openMainPage() {
   // 用户无法直接查看主页面窗口的 console 日志（TRTC SDK 的报错、调用路径全藏在渲染进程）。
   // 通过 webContents.on('console-message') 把所有 console.log/warn/error 输出到主进程控制台，
   // 这样 npm run dev 的终端里就能看到 SDK 内部到底干了什么。
-  mainPageWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+  // 注意：监听函数必须只声明 1 个形参（用 rest 收旧参数）——Electron 按 listener.length 判定是否旧签名并打弃用告警。
+  mainPageWindow.webContents.on('console-message', (event, ...rest) => {
     var tag = '[MainPage Console]'
-    // level: 0=verbose, 1=info, 2=warning, 3=error
-    if (level === 3) console.error(tag, message, '|', sourceId, ':', line)
-    else if (level === 2) console.warn(tag, message, '|', sourceId, ':', line)
-    else console.log(tag, message, '|', sourceId, ':', line)
+    var msg, lv, ln, src
+    if (rest.length >= 4) {
+      // Electron < 35: (event, level:number, message, line, sourceId)
+      lv = rest[0]; msg = rest[1]; ln = rest[2]; src = rest[3]
+    } else {
+      // Electron >= 35: (event<{level:string, message, lineNumber, sourceId}>)
+      msg = event.message; ln = event.lineNumber; src = event.sourceId
+      lv = event.level === 'error' ? 3 : event.level === 'warning' ? 2 : 1
+    }
+    if (lv === 3) console.error(tag, msg, '|', src, ':', ln)
+    else if (lv === 2) console.warn(tag, msg, '|', src, ':', ln)
+    else console.log(tag, msg, '|', src, ':', ln)
   })
 
   // ─── 主窗口快捷键「白名单 + 防火墙」（窗口级，仅主页面聚焦时生效）───
