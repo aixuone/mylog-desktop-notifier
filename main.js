@@ -2035,7 +2035,7 @@ function openMainPage() {
     minWidth: 800,
     minHeight: 480,
     show: false,                 // 先隐藏，splash 渲染完成后由 ready-to-show 显示
-    title: 'e日志',           // 系统标题栏显示文本（与设置/诊断/工作台窗口一致）
+    title: '我的日志-44',           // 44.x 试验版标识（系统标题栏显示文本；网页 document.title 变更不再覆盖）
     frame: true,                 // 使用系统默认标题栏（最小化/最大化/关闭由 OS 提供），与设置/诊断/工作台窗口风格统一
     resizable: true,
     minimizable: true,
@@ -2047,6 +2047,12 @@ function openMainPage() {
     //   backgroundThrottling:false —— 窗口隐藏到托盘/失焦时，网络与定时器仍全速（否则节流到 1 次/秒，后台加载明显变慢）
     //   v8CacheOptions:'bypassHeatCheck' —— V8 代码缓存跳过"热度检查"，二次启动直接命中字节码缓存，SPA 大包体（Vue+TRTC+TUIKit）编译提速明显
     webPreferences: { ...makeWebPrefs(), backgroundThrottling: false, v8CacheOptions: 'bypassHeatCheck' },
+  })
+
+  // 固定窗口标题为试验版标识，避免被网页 document.title 覆盖。
+  mainPageWindow.on('page-title-updated', (e) => {
+    e.preventDefault()
+    mainPageWindow.setTitle('我的日志-44')
   })
 
   // 关闭即隐藏到托盘（继续当前页面），而非销毁；真正退出由全局 isQuitting 控制。
