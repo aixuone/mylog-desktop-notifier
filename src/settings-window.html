@@ -343,6 +343,8 @@ input[type=range] { width: 220px; accent-color: #185FA5; }
 .link-banner .lb-reason { font-weight: 500; font-size: 12px; opacity: 0.9; }
 
 .hint-line { font-size: 12px; color: #9A9893; margin-top: 8px; line-height: 1.6; }
+/* 快捷键回退 / 冲突提示（2026-12-11）：用警示色区分「你设的键被占用，已改用 X」 */
+.hint-line.err { color: #D9534F; }
 
 /* 托盘在线用户列表（与托盘右键菜单一致） */
 .tray-users { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
@@ -396,6 +398,15 @@ input[type=range] { width: 220px; accent-color: #185FA5; }
           <button class="hk-reset" id="hk-reset" type="button">恢复默认</button>
         </div>
         <!-- <div class="hint-line">点击输入框后按下组合键（如 Ctrl+Shift+M）。保存后立即生效，无需重启。</div> -->
+      </div>
+      <!-- 截图快捷键（2026-12-11 需求 rEupCp-followup：原来只能改设置文件、无 UI） -->
+      <div class="row" style="flex-direction:column; align-items:stretch;">
+        <div class="label" style="margin-bottom:6px;">截图快捷键</div>
+        <div class="hk-wrap">
+          <button class="hk-input" id="hk-screenshot" type="button">点击设置</button>
+          <button class="hk-reset" id="hk-ss-reset" type="button">恢复默认</button>
+        </div>
+        <div class="hint-line" id="hk-ss-hint">点击后按下组合键（如 Ctrl+Shift+A）。保存后立即生效，无需重启。</div>
       </div>
       <!-- <div class="row" style="flex-direction:column; align-items:stretch;">
         <div class="label" style="margin-bottom:6px;">显示/隐藏个人工作台快捷键</div>
@@ -501,9 +512,17 @@ function deepMergeLocal(base, over) {
   return out
 }
 
+/**
+ * 局部保存设置。
+ * ⚠️ 2026-12-11：改为返回 Promise（主进程 settings-save 由 send 改 invoke）。
+ *    - 普通字段：返回值无非空校验用途，老调用方不取返回值照旧工作；
+ *    - 截图快捷键：主进程在返回值里带 `screenshotHotkey: { ok, accel, reason }`，
+ *      调用方据此回显「实际生效的键」（见 renderScreenshotHotkeyInput）。
+ */
 function save(partial) {
-  api.settingsSave(partial)
+  var p = api.settingsSave(partial)
   S = deepMergeLocal(S, partial)
+  return p
 }
 
 function getCandidates() { return C }
@@ -666,6 +685,7 @@ function renderGeneral() {
   })
   refreshLinkage()
   renderHotkeyInput()
+  renderScreenshotHotkeyInput()
 }
 
 // 将按键事件规范化为 Electron accelerator 键名
@@ -679,19 +699,37 @@ function normalizeAccelKey(e) {
   return map[k] || k                                       // F1..F12 / Enter / Tab / PageUp ...
 }
 
-// 显示/隐藏网页窗口快捷键：捕获式输入，修改后即时生效
-function renderHotkeyInput() {
-  var btn = document.getElementById('hk-mainpage')
-  var reset = document.getElementById('hk-reset')
+// ── 通用「快捷键捕获输入」渲染器（2026-12-11 抽出）─────────────────────
+// 抽出的原因：截图快捷键（hk-screenshot）与显隐网页窗口（hk-mainpage）需要**完全相同**
+// 的交互（捕获期间临时注销全局键、Esc 取消、必须带修饰键、保存后即时生效），
+// 复制一份必然下次改一处漏一处。差异只有 id / 字段名 / 默认值 / 保存后处理。
+//
+// @param opts.btnId / opts.resetId / opts.hintId  三个 DOM id
+// @param opts.field        写入的设置字段名（'mainPageHotkey' / 'screenshotHotkey'）
+// @param opts.defaultValue 恢复默认时的值
+// @param opts.afterSave    可选：保存后回调（截图键用它回显「实际生效的键」）
+function renderHotkeyField(opts) {
+  var btn = document.getElementById(opts.btnId)
   if (!btn) return
+  var reset = document.getElementById(opts.resetId)
+  var hint = opts.hintId ? document.getElementById(opts.hintId) : null
+  var defaultHint = hint ? hint.textContent : ''
   var capturing = false
+
+  function setHint(text, isErr) {
+    if (!hint) return
+    hint.textContent = text || defaultHint
+    hint.classList.toggle('err', !!isErr)
+  }
+  function current() { return S[opts.field] || opts.defaultValue }
   function cancelCapture() {
     if (!capturing) return
     capturing = false
     try { document.removeEventListener('keydown', onKey, true) } catch (e) {}
     btn.classList.remove('capturing')
-    btn.textContent = S.mainPageHotkey || 'CommandOrControl+Shift+M'
+    btn.textContent = current()
     try { api.setHotkeyCapture(false) } catch (e) {}   // 恢复全局快捷键
+    setHint('')
   }
   function onKey(e) {
     e.preventDefault(); e.stopPropagation()
@@ -708,25 +746,74 @@ function renderHotkeyInput() {
     capturing = false
     btn.classList.remove('capturing')
     try { api.setHotkeyCapture(false) } catch (e2) {}   // 恢复全局快捷键
-    save({ mainPageHotkey: combo })
     btn.textContent = combo
+    var partial = {}
+    partial[opts.field] = combo
+    var res = save(partial)
+    if (typeof opts.afterSave === 'function') opts.afterSave(res, combo, { btn: btn, setHint: setHint })
   }
   btn.onclick = function () {
     if (capturing) { cancelCapture(); return }
     capturing = true
     btn.classList.add('capturing')
     btn.textContent = '按下快捷键… (Esc 取消)'
+    setHint('按下组合键后立即保存（Esc 取消）')
     try { api.setHotkeyCapture(true) } catch (e) {}     // 捕获期间临时注销，避免 OS 吞掉组合键
     document.addEventListener('keydown', onKey, true)
   }
   btn.onblur = cancelCapture
-  reset.onclick = function () {
-    cancelCapture()
-    save({ mainPageHotkey: 'CommandOrControl+Shift+M' })
-    btn.textContent = 'CommandOrControl+Shift+M'
+  if (reset) {
+    reset.onclick = function () {
+      cancelCapture()
+      btn.textContent = opts.defaultValue
+      var partial = {}
+      partial[opts.field] = opts.defaultValue
+      var res = save(partial)
+      if (typeof opts.afterSave === 'function') opts.afterSave(res, opts.defaultValue, { btn: btn, setHint: setHint })
+    }
   }
-  btn.textContent = S.mainPageHotkey || 'CommandOrControl+Shift+M'
+  btn.textContent = current()
   btn.classList.remove('capturing')
+}
+
+// 显示/隐藏网页窗口快捷键：捕获式输入，修改后即时生效
+function renderHotkeyInput() {
+  renderHotkeyField({
+    btnId: 'hk-mainpage',
+    resetId: 'hk-reset',
+    field: 'mainPageHotkey',
+    defaultValue: 'CommandOrControl+Shift+M',
+  })
+}
+
+/**
+ * 截图快捷键（2026-12-11 需求 rEupCp-followup：此前只能改 settings.json，无 UI）。
+ *
+ * ⚠️ 关键差异：截图键是**全局键**，用户设的键可能被别的软件占用 ——
+ *    主进程 `screenshot.rebind()` 会自动回退候选键并返回**实际生效的 accel**。
+ *    这里必须把回退结果如实回显（否则按钮显示「用户设的键」，实际生效的却是别的键，
+ *    用户按下去没反应会以为功能坏了）。
+ */
+function renderScreenshotHotkeyInput() {
+  renderHotkeyField({
+    btnId: 'hk-screenshot',
+    resetId: 'hk-ss-reset',
+    hintId: 'hk-ss-hint',
+    field: 'screenshotHotkey',
+    defaultValue: 'CommandOrControl+Shift+A',
+    afterSave: function (res, want, ctx) {
+      // 主进程返回 { ok, screenshotHotkey: { ok, accel, reason } }
+      var r = res && res.screenshotHotkey
+      if (!r) { ctx.btn.textContent = want; return }
+      if (r.ok && r.accel) {
+        ctx.btn.textContent = r.accel
+        ctx.setHint(r.accel === want ? '' : '你设的快捷键被占用，已自动改用 ' + r.accel, r.accel !== want)
+      } else {
+        ctx.btn.textContent = S.screenshotHotkey || 'CommandOrControl+Shift+A'
+        ctx.setHint('该快捷键不可用：' + (r.reason || '未知原因'), true)
+      }
+    },
+  })
 }
 
 // （个人工作台快捷键设置已移除：功能入口关闭，相关 UI 已注释）

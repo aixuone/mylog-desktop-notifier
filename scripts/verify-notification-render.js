@@ -263,6 +263,78 @@ push([mk('e', '孙七', '一二三四五六七八九十一二三四五六七八�
   ok('R18 ✕ 发送 force close', calls.some((c) => c[0] === 'close' && c[1] === true))
 }
 
+// ── R20 表情渲染（[TUIEmoji_Xxx] → 图片）── 2026-12-09 报障
+{
+  const em = mk('emoji1', '群聊', '哈哈哈[TUIEmoji_Guffaw]真不错', 1, { isGroup: true, senderNick: '张三' })
+  push([em])
+  const lastEl = rows()[0].querySelector('.last')
+  const img = lastEl.querySelector('img.emoji')
+  ok('R20 表情占位符转成图片', !!img, 'innerHTML=' + lastEl.innerHTML.slice(0, 120))
+  ok('R20 图片地址正确', !!img && img.getAttribute('src') === 'https://web.sdk.qcloud.com/im/assets/emoji-plugin/emoji_2@2x.png',
+    img && img.getAttribute('src'))
+  ok('R20 占位符原文不再出现在可见文本', lastEl.textContent.indexOf('[TUIEmoji_') < 0,
+    'text=' + lastEl.textContent)
+  ok('R20 表情两侧文字保留', lastEl.textContent.indexOf('哈哈哈') > 0 && lastEl.textContent.indexOf('真不错') > 0,
+    'text=' + lastEl.textContent)
+  ok('R20 发言人前缀仍在', lastEl.querySelector('.sender-nick')?.textContent === '张三')
+
+  // 不含表情的普通消息：不生成 img，走纯文本
+  push([mk('plain', '李四', '纯文字消息', 1)])
+  const plainLast = rows().find((r) => r.getAttribute('data-id') === 'plain').querySelector('.last')
+  ok('R20 无表情消息不产生 img', plainLast.querySelector('img.emoji') === null)
+  ok('R20 无表情消息文本正确', plainLast.textContent === '纯文字消息')
+
+  // 长文本截断不得把占位符切一半（防止渲染出半截 [TUIEmoji_Guf）
+  const many = 'x'.repeat(50) + '[TUIEmoji_Guffaw]'
+  push([mk('trunc', '王五', many, 1, { isGroup: true, senderNick: '王五' })])
+  const truncLast = rows().find((r) => r.getAttribute('data-id') === 'trunc').querySelector('.last')
+  ok('R20 超长文本截断后不残留半截占位符', truncLast.textContent.indexOf('[TUIEmoji_') < 0,
+    'text=' + truncLast.textContent)
+}
+
+// ── R21 发送人昵称 / 会话名里的表情也要渲染成图片 ── 2026-12-14
+// 昵称（群名片 / IM 昵称）与会话名都可以含 `[TUIEmoji_Xxx]`。旧实现昵称走 escapeHtml、
+// 会话名走 textContent ⇒ 同一行里「内容=表情图、发送人/标题=[TUIEmoji_Xxx] 文字」的半修状态。
+{
+  const nk = mk('nickemoji', '群聊', '收到', 1, { isGroup: true, senderNick: '[TUIEmoji_Smile]张三' })
+  push([nk])
+  const row = rows()[0]
+  const nickEl = row.querySelector('.last .sender-nick')
+  const nickImg = nickEl && nickEl.querySelector('img.emoji')
+  ok('R21 昵称中的表情转成图片', !!nickImg,
+    'nickInnerHTML=' + (nickEl ? nickEl.innerHTML.slice(0, 120) : '(无)'))
+  ok('R21 昵称表情图地址正确',
+    !!nickImg && nickImg.getAttribute('src') === 'https://web.sdk.qcloud.com/im/assets/emoji-plugin/emoji_6@2x.png',
+    nickImg && nickImg.getAttribute('src'))
+  ok('R21 昵称里的占位符原文不再出现', !nickEl || nickEl.textContent.indexOf('[TUIEmoji_') < 0,
+    'nickText=' + (nickEl ? nickEl.textContent : ''))
+  ok('R21 昵称保留可读文字', !!nickEl && nickEl.textContent.indexOf('张三') >= 0,
+    'nickText=' + (nickEl ? nickEl.textContent : ''))
+  ok('R21 昵称内容仍是转义安全的（无原始标签注入）',
+    !!nickEl && nickEl.querySelectorAll('script').length === 0)
+
+  // 头像兜底首字符取的是**会话名**（it.name），不是发言人昵称；
+  // 会话名同样可以含占位符，charAt(0) 会得到 "[" ⇒ 必须剥掉占位符再取。
+  push([mk('nameemoji', '[TUIEmoji_Smile]测试群', 'hi', 1, { isGroup: true, senderNick: '张三' })])
+  const nameRow = rows().find((r) => r.getAttribute('data-id') === 'nameemoji')
+  ok('R21 头像兜底取「真正的第一个字符」', nameRow.querySelector('.afb').textContent === '测',
+    'afb=' + JSON.stringify(nameRow.querySelector('.afb').textContent))
+  const nameImg = nameRow.querySelector('.name img.emoji')
+  ok('R21 会话名中的表情转成图片', !!nameImg,
+    'nameInnerHTML=' + nameRow.querySelector('.name').innerHTML.slice(0, 120))
+  ok('R21 会话名表情图地址正确',
+    !!nameImg && nameImg.getAttribute('src') === 'https://web.sdk.qcloud.com/im/assets/emoji-plugin/emoji_6@2x.png',
+    nameImg && nameImg.getAttribute('src'))
+  ok('R21 会话名保留可读文字', nameRow.querySelector('.name').textContent === '测试群',
+    'name=' + nameRow.querySelector('.name').textContent)
+
+  // 纯占位符会话名：剥完为空 → 回落 '?'，而不是 "["
+  push([mk('nameonly', '[TUIEmoji_Smile]', 'hi', 1)])
+  const onlyRow = rows().find((r) => r.getAttribute('data-id') === 'nameonly')
+  ok('R21 纯表情会话名的头像兜底回落 ?', onlyRow.querySelector('.afb').textContent === '?',
+    'afb=' + JSON.stringify(onlyRow.querySelector('.afb').textContent))
+}
+
 console.log('\n═══ 渲染层校验 ═══')
 console.log('通过 ' + (total - bad) + ' / ' + total)
 console.log(bad ? '结果：FAIL' : '结果：PASS')

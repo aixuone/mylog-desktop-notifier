@@ -5,7 +5,7 @@
 
 ---
 
-## 一、随应用打包的 npm 依赖（均为 MIT 系许可，可商用）
+## 一、随应用打包的 npm 依赖（均为 MIT / Apache-2.0 等宽松许可，可商用）
 
 | 组件 | 版本 | 许可 | 用途 |
 |---|---|---|---|
@@ -13,6 +13,7 @@
 | solarlunar | 3.x | MIT | 农历换算 |
 | ws | 8.18.0 | MIT | 本地 WebSocket 通道 |
 | Electron | 32.3.3 | MIT | 桌面应用框架 |
+| @open-snapora/electron | 1.0.7 | MIT | 快捷键截图插件（含贴图置顶 + 保存/复制；来源 https://github.com/open-toolkits/open-snapora）。**纯 JS 无原生二进制**；内建 zh-CN 文案表 |
 
 ## 二、明确未使用的收费组件
 

@@ -1,6 +1,6 @@
 {
   "name": "mylog-desktop-notifier",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "author": "ixu",
   "description": "e日志-桌面端",
   "main": "main.js",
@@ -27,7 +27,8 @@
     "copyright": "Copyright (c) 2026 tianyuan",
     "asar": true,
     "asarUnpack": [
-      "assets/**/*"
+      "assets/**/*",
+      "node_modules/@open-snapora/electron/dist/**"
     ],
     "directories": {
       "output": "dist-installer-new"
@@ -101,6 +102,7 @@
     }
   },
   "dependencies": {
+    "@open-snapora/electron": "^1.0.7",
     "pinyin-pro": "^3.29.1",
     "solarlunar": "^3.1.0",
     "ws": "8.18.0"

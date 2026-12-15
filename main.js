@@ -19,6 +19,10 @@ const workbenchStore = require('./lib/workbenchStore')
 const { createRingtoneResolver } = require('./lib/ringtoneResolver')
 const { createNotificationCenter } = require('./lib/notificationCenter')
 const appLog = require('./lib/appLog')
+const { evaluateUnreadProbe } = require('./lib/emailUnreadProbe')
+const screenshot = require('./lib/screenshot')
+// 「下载完成后再打开」的等待逻辑（超时兜底 + 竞态轮询），纯逻辑便于单测（见 scripts/verify-open-when-complete.js）
+const { createOpenWhenComplete } = require('./lib/openWhenComplete')
 
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
@@ -94,6 +98,12 @@ let workbenchWindow = null     // 个人工作台窗口单例
 let downloadsWindow = null     // 下载中心面板窗口单例
 let boardOverlayWindow = null  // 画板「真·OS 全屏」透明覆盖窗口单例
 let emailWindow = null         // 邮箱窗口单例
+// 邮箱「新邮件」轮询状态（详见 docs/pm/W3-邮件桌面通知.md）
+let emailUnread = 0            // 邮箱窗口解析出的未读邮件数（0=无/未知），并入托盘未读
+let emailUnreadSeen = null     // 上次观测到的未读数（null=尚未建立基线，首次观测不通知）
+let emailNotifiedUnread = 0    // 已通知到的未读数（同一/更低未读数不重复轰炸）
+let emailUnreadTimer = null    // 轮询定时器
+let emailPollInFlight = false  // 防止慢查询导致轮询重叠
 let lastSharedScreen = null    // 共享源（选源窗口路径，优先级高）：{ type:'screen'|'window', displayId, name }
 let shimShareSource = null     // 共享源（shim 路径：SDK 实际共享的那个源，桌面端的主路径）
 // 本机（桌面端）当前是否真的在共享屏幕。
@@ -322,7 +332,7 @@ function endRingingState() {
 function deriveTrayState() {
   // Priority: ringing > unread(IM+邮件) > default/gray
   if (isRinging) return 'ringing'  // Don't auto-override ringing
-  if (unreadCount > 0) return 'unread'
+  if (unreadCount > 0 || emailUnread > 0) return 'unread'
   return hasConnectedClients() ? 'default' : 'gray'
 }
 
@@ -406,7 +416,13 @@ function makeWebPrefs() {
 // 可信来源：官方域名 / 本地回环 / 本机内置页面(file://，仅我们自己的 UI)。
 // 仅对可信来源放行一组"安全"Web API；危险权限(camera 等)即便可信也默认拒绝。
 var TRUSTED_RE = /^https?:\/\/(?:[^\/]+\.)?tygps\.com|^https?:\/\/(localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)|^file:\/\//i
-var SAFE_PERMISSIONS = ['media', 'display-capture', 'fullscreen', 'clipboard-read', 'clipboard-write', 'pointerLock', 'notifications', 'geolocation']
+// ★ 剪贴板【写】权限在 Electron 里的真实名称是 'clipboard-sanitized-write'（见 electron.d.ts
+// 里 setPermissionCheckHandler 的 permission 联合类型），**不是** 'clipboard-write'。
+// 之前只写了 'clipboard-write'，导致 permissionAllowed 永远匹配不上 → 渲染进程
+// navigator.clipboard.write 被 Chromium 直接拒绝，报
+// NotAllowedError: Failed to execute 'write' on 'Clipboard': Write permission denied（复制图片失败）。
+// 两个名字都保留：新版本用 sanitized-write，旧名仅作历史兼容（多一项对诊断页无副作用）。
+var SAFE_PERMISSIONS = ['media', 'display-capture', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write', 'clipboard-write', 'pointerLock', 'notifications', 'geolocation']
 function permissionAllowed(url, permission) {
   return TRUSTED_RE.test(url || '') && SAFE_PERMISSIONS.indexOf(permission) !== -1
 }
@@ -1060,18 +1076,52 @@ function updateUnreadCount(count) {
   updateTrayTooltip()
 }
 
-// 托盘 tooltip 统一出口：IM 未读 + 邮件未读 都体现在这里
+// 托盘 tooltip 统一出口：IM 未读 + 在线状态 都体现在这里
+// ★ 2026-12-15 需求：托盘悬停提示里的「邮件 N 封未读」去掉（邮件未读只在侧栏角标显示）。
+//   「来邮件弹窗通知」保留（notifyNewMail），不受影响。
 function updateTrayTooltip() {
   if (!tray) return
   const onlineCount = Array.from(connectedClients.values()).filter(u => u.connected).length
+  const parts = []
+  if (unreadCount > 0) parts.push(`${unreadCount} 条未读`)
+  const unreadTxt = parts.length ? ` | ${parts.join(' | ')}` : ''
   if (onlineCount > 0) {
     const names = Array.from(connectedClients.values())
       .filter(u => u.connected)
       .map(u => u.userName || u.userId)
       .join(', ')
-    tray.setToolTip(`e日志-通知助手 | ${onlineCount} 人在线${unreadCount > 0 ? ` | ${unreadCount} 条未读` : ''}`)
+    tray.setToolTip(`e日志-通知助手 | ${onlineCount} 人在线${unreadTxt}`)
   } else {
-    tray.setToolTip(`e日志-通知助手 | 未连接${unreadCount > 0 ? ` | ${unreadCount} 条未读` : ''}`)
+    tray.setToolTip(`e日志-通知助手 | 未连接${unreadTxt}`)
+  }
+}
+
+// 邮件未读数 → 网页（侧栏「邮箱」菜单红点+数字的唯一数据源）
+// 通道命名与既有 titlebar-* 推送保持一致（preload 订阅 → 网页 store 消费）。
+function pushEmailUnreadToWeb() {
+  if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+  try { mainPageWindow.webContents.send('email-unread-changed', emailUnread) } catch (e) {}
+}
+
+// 邮件未读数变化 → 刷新托盘图标/提示 + 推送网页（不重复轰炸通知；通知逻辑见 pollEmailUnread）
+function applyEmailUnread(count) {
+  const c = Math.max(0, Number(count) || 0)
+  const changed = (c !== emailUnread)
+  emailUnread = c
+  if (changed) {
+    // ① 网页侧栏「邮箱」角标（红点+数字）——同一条链路的消费方之一。
+    //    仅变化时推；网页每次加载完成由 mainPageWindow did-finish-load 补推初值。
+    pushEmailUnreadToWeb()
+    // ② 托盘图标：邮件未读也要能显示"未读"状态（ringing 优先级最高，不覆盖）
+    if (trayIconState !== 'ringing') {
+      if (emailUnread > 0 || unreadCount > 0) setTrayState('unread')
+      else if (trayIconState === 'unread') setTrayState(deriveTrayState())
+    }
+    // ③ 托盘 tooltip + 菜单文案（菜单是快照，不会自动刷新，必须重建）
+    updateTrayTooltip()
+    // ★ 2026-12-11：菜单里的「邮箱 (N 封未读)」文案依赖 emailUnread，
+    //   未读数一变就重建菜单，否则用户右键看到的是旧数字。
+    try { if (tray) updateTrayMenu() } catch (e) { /* 托盘未就绪时忽略 */ }
   }
 }
 
@@ -1241,8 +1291,8 @@ function updateTrayMenu() {
 
   // 下载中心：查看网页下载任务，打开文件 / 打开所在目录
   menuItems.push({ label: '下载中心', click: () => openDownloadsWindow() })
-  // 邮箱：打开阿里企业邮箱（固定地址窗口）
-  menuItems.push({ label: '邮箱', click: () => openEmailWindow() })
+  // 邮箱入口已按需求去掉（2026-12-15）：托盘右键不再有「邮箱」，入口只剩网页侧栏。
+  // 「来邮件弹窗通知」保留（见 notifyNewMail），不受此项影响。
   // 屏幕画板（桌面端专属）：把透明涂鸦层开到被共享的屏幕 / 当前显示器上。
   // 仅手动入口（需求4：开启屏幕共享不再自动开屏板，必须用户主动点击才开）。
   // menuItems.push({
@@ -1784,6 +1834,18 @@ app.whenReady().then(() => {
     // 工作台数据预载（功能入口已移除，仅保留数据层以备后续复用）
     workbenchStore.load()
 
+    // ── 快捷键截图（todo rEupCp）──────────────────────
+    // 默认 Ctrl/⌘+Shift+A 触发全屏框选截图；被占用时自动回退候选键并记日志。
+    try {
+      const scRes = screenshot.init({
+        hotkey: (settingsStore.get() && settingsStore.get().screenshotHotkey) || '',
+        log: (m) => { try { console.log(m) } catch (e) {} },
+      })
+      if (scRes && scRes.ok) console.log('[Screenshot] Ready | hotkey=' + scRes.accel)
+      else console.warn('[Screenshot] 未启用（' + (scRes && scRes.reason) + '）')
+    } catch (e) { console.warn('[Screenshot] 初始化异常:', e && e.message) }
+    // ─────────────────────────────────────────────
+
     // 首开提速①：提前预热到主页的 DNS/TCP/TLS（省去渲染进程发起首个请求时的建连 RTT）
     try {
       const preUrl = (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
@@ -1798,6 +1860,10 @@ app.whenReady().then(() => {
 
     // 启动即打开主页面窗口（默认展示网页，符合"启动时网页窗口应默认打开"）
     openMainPage()
+
+    // 后台邮件未读采集：侧栏「邮箱」角标的数据源必须持续存活（详见该函数注释）。
+    // 放在 openMainPage 之后：网页稍后才加载完成，mainPageWindow did-finish-load 会补推初值。
+    startEmailBackgroundMail()
 
     startHttpServer((err) => {
       if (err) {
@@ -1834,6 +1900,8 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuitting = true
+  // 注销截图全局快捷键 + 关闭复用中的截图窗口，避免残留（todo rEupCp）
+  try { screenshot.dispose() } catch (e) {}
   // 退出前把邮箱 SSO 会话落盘（关窗时已存过，这里兜底确保最新）
   saveEmailSession()
   stopStaleCleanup()
@@ -2165,6 +2233,33 @@ function openMainPage() {
 
   // 主页面显隐快捷键（默认 Ctrl/⌘+Shift+M，可在「设置-通用」中自定义，修改后即时生效）
   registerMainPageHotkey()
+
+  // ── 主窗口焦点上报（权威） ──
+  // 网页侧要判断「用户是否真的在看」（失焦不自动标已读、失焦要弹提醒），
+  // 但渲染进程的 document.hasFocus() 在 Electron 里不可靠：窗口被别的应用遮挡
+  // 而仍是活动窗口时它返回 true ⇒ 误判成"在看"，消息被错误地自动已读。
+  // 只有主进程的 win.isFocused() / focus·blur 事件才是权威信号，统一转发给网页。
+  try {
+    const sendWindowFocus = (focused) => {
+      try {
+        if (mainPageWindow && !mainPageWindow.isDestroyed()) {
+          mainPageWindow.webContents.send('window-focus', focused)
+        }
+      } catch (e) { /* noop */ }
+    }
+    mainPageWindow.on('focus', () => sendWindowFocus(true))
+    mainPageWindow.on('blur', () => sendWindowFocus(false))
+    // 页面每次加载完成补发一次当前状态（网页订阅时才知道初始值）
+    mainPageWindow.webContents.on('did-finish-load', () => {
+      try { sendWindowFocus(mainPageWindow.isFocused()) } catch (e) { /* noop */ }
+      // 补推当前邮件未读数：侧栏「邮箱」角标的数据源是 pushEmailUnreadToWeb()，
+      // 而它只在数值**变化**时推送。若邮箱轮询先于网页加载完成（后台常驻场景必然如此），
+      // 网页就会永远拿不到初值 → 角标不显示。故每次页面加载完成都补推一次当前值。
+      try { pushEmailUnreadToWeb() } catch (e) { /* noop */ }
+    })
+  } catch (e) {
+    console.warn('[Focus] 主窗口焦点上报注册失败:', e && e.message)
+  }
 
   mainPageWindow.on('closed', () => {
     mainPageWindow = null
@@ -2651,8 +2746,12 @@ function handleBrowserMessage(ws, msg) {
     case 'ACTIVE_CONVERSATION':
       if (notificationCenter) {
         const cid = (msg.payload && msg.payload.conversationId) ? msg.payload.conversationId : null
-        notificationCenter.setActiveConversation(cid)
-        console.log('[WS] Active conversation:', cid)
+        // pageActive：网页自己上报的「页面是否被用户看着」（false = 已切到别的应用/最小化）。
+        // 这是「打开着该会话就不弹」的权威信号，比主进程 isFocused() 可靠
+        // （浏览器访问网页、窗口被遮挡时 isFocused 会失真）。缺省为 null = 老网页端，退回旧判断。
+        const pageActive = (msg.payload && typeof msg.payload.pageActive === 'boolean') ? msg.payload.pageActive : null
+        notificationCenter.setActiveConversation(cid, pageActive)
+        console.log('[WS] Active conversation:', cid, '| pageActive=', pageActive)
       }
       break
 
@@ -3091,11 +3190,25 @@ ipcMain.handle('settings-load', () => {
   }
 })
 
-ipcMain.on('settings-save', (event, partial) => {
-  if (!partial || typeof partial !== 'object') return
+ipcMain.handle('settings-save', (event, partial) => {
+  if (!partial || typeof partial !== 'object') return { ok: false, error: 'bad-partial' }
   settingsStore.set(partial)
   if (partial && typeof partial.mainPageHotkey === 'string') registerMainPageHotkey()
+  // 截图快捷键变更：重新绑定全局键（2026-12-11 需求）。
+  // ⚠️ 走 screenshot.rebind 而不是 init —— init 幂等短路，改键不会生效（见 lib/screenshot.js）。
+  // 返回实际生效的 accel，供设置面板如实回显「你设的键被占用，已回退到 X」。
+  if (partial && typeof partial.screenshotHotkey === 'string') {
+    let rebindRes = null
+    try {
+      rebindRes = screenshot.rebind(partial.screenshotHotkey)
+    } catch (e) {
+      rebindRes = { ok: false, accel: null, reason: (e && e.message) || 'rebind error' }
+    }
+    if (notificationCenter) notificationCenter.notifySettingsChanged()
+    return { ok: true, screenshotHotkey: rebindRes }
+  }
   if (notificationCenter) notificationCenter.notifySettingsChanged()
+  return { ok: true }
 })
 
 // 捕获快捷键期间：临时注销全局显隐快捷键（避免 OS 在捕获时吞掉组合键），结束后恢复
@@ -3440,8 +3553,10 @@ ipcMain.on('titlebar:menu', (e, key) => {
 // ─── Downloads window (下载中心：任务列表 + 打开文件/所在目录) ──────
 // will-download 处理：落盘到用户下载目录 + 记录任务 + 广播进度/状态
 // 注意 fs/path 已在文件顶部 require（这里可直接使用）
-// 网页通过 downloads:trigger-url 发起的下载：URL → web 指定文件名 的临时映射，
-// will-download 命中后取一次即删。网页侧知道真实文件名（COS 签名 URL 路径里没有）。
+// 网页通过 downloads:trigger-url 发起的下载：URL → { fileName, downloadId } 的临时映射，
+// will-download 命中后取一次即删。网页侧知道真实文件名（COS 签名 URL 路径里没有）；
+// downloadId 是发起时**预分配**的下载记录 id，随 trigger-url 返回值交给网页，
+// 供其下载完成后调 downloads:open / downloads:open-when-complete 打开本地文件。
 const pendingDownloadNames = new Map()
 function sanitizeDlName(n) {
   return String(n || '').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '').trim()
@@ -3459,9 +3574,16 @@ function handleWillDownload(event, item) {
   try { if (!fs.existsSync(downDir)) fs.mkdirSync(downDir, { recursive: true }) } catch (e) {}
   // 同名文件自动加序号 (1)/(2)…，避免覆盖已有文件
   let name = item.getFilename() || 'download'
+  // 网页触发的下载会在 pendingDownloadNames 里登记 { fileName, downloadId }（取一次即删）。
+  // downloadId 是网页发起时预分配的记录 id，这里复用同一个 id，保证网页拿到的 id == 真实记录 id。
+  let preId = ''
   try {
     const hint = pendingDownloadNames.get(item.getURL())
-    if (hint) { pendingDownloadNames.delete(item.getURL()); name = hint }
+    if (hint) {
+      pendingDownloadNames.delete(item.getURL())
+      if (hint.fileName) name = hint.fileName
+      if (hint.downloadId) preId = hint.downloadId
+    }
   } catch (e) {}
   const extIdx = name.lastIndexOf('.')
   const base = extIdx > 0 ? name.slice(0, extIdx) : name
@@ -3471,7 +3593,7 @@ function handleWillDownload(event, item) {
   item.setSavePath(target)
 
   const rec = {
-    id: 'dl-' + (++downloadSeq),
+    id: preId || ('dl-' + (++downloadSeq)),
     filename: path.basename(target),
     savePath: target,
     url: item.getURL() || '',
@@ -3485,21 +3607,31 @@ function handleWillDownload(event, item) {
   }
   downloads.unshift(rec)
   broadcastDownloads()
-  // 下载开始：菜单角标 + 自动弹出下载面板，让用户立即看到进度（可手动关闭，下次下载再次弹出）
+  // 下载开始：菜单角标 + 下载进度显示
   try { if (mainPageWindow && !mainPageWindow.isDestroyed()) mainPageWindow.setMenu(buildWindowMenu()) } catch (e2) {}
-  openDownloadsWindow()
+  // ★ 2026-12-11 需求（用户验收打回 3①）：「下载时**不再**主动弹下载中心的弹窗，
+  //   把下载进度放到聊天文件消息中」。
+  //   旧行为：每次下载都 `openDownloadsWindow()` 弹出独立下载面板窗口，打断聊天。
+  //   新行为：**不自动弹窗**；改为把进度广播给**网页**（mainPageWindow），
+  //          由网页端的文件消息气泡就地显示进度（见 web 端 useChatFileDownload / ChatFileMessage）。
+  //          用户仍可从托盘菜单「下载中心」手动打开面板查看全部历史。
+  broadcastToMainPage({ type: 'DOWNLOAD_PROGRESS', payload: publicDownloadRecord(rec) })
   item.on('updated', (e, state) => {
     if (state === 'progressing') {
       rec.receivedBytes = item.getReceivedBytes()
       rec.totalBytes = item.getTotalBytes()
     }
     broadcastDownloads()
+    // 进度实时同步给网页（气泡里的进度条据此刷新）
+    broadcastToMainPage({ type: 'DOWNLOAD_PROGRESS', payload: publicDownloadRecord(rec) })
   })
   item.on('done', (e, state) => {
     rec.state = state === 'completed' ? 'completed' : (state === 'cancelled' ? 'cancelled' : 'interrupted')
     rec.receivedBytes = item.getReceivedBytes()
     rec.totalBytes = item.getTotalBytes()
     broadcastDownloads()
+    // 终态同步给网页：气泡据此从「进度中」切到「已下载（显示打开按钮）」
+    broadcastToMainPage({ type: 'DOWNLOAD_PROGRESS', payload: publicDownloadRecord(rec) })
     try { if (mainPageWindow && !mainPageWindow.isDestroyed()) mainPageWindow.setMenu(buildWindowMenu()) } catch (e2) {}
     // 终态（完成/失败/取消）落盘，使下载记录在进程重启后仍然存在
     try { settingsStore.persistDownloadHistory(downloads) } catch (e4) {}
@@ -3622,6 +3754,41 @@ function isEmailSite(url) {
   }
 }
 
+// ─── 邮箱内链接外开（2026-12-15 需求）────────────────────────────
+// 需求：邮箱内打开的链接一律用系统浏览器新窗口，不得在当前窗口把邮箱页顶掉。
+// 现状问题：will-navigate 对 *.aliyun.com 一概放行 → 邮件正文里的阿里链接会把
+//   邮箱主页顶掉，且窗口无后退按钮，用户回不去。
+// 例外（必须在窗口内）：登录 / SSO 流程 —— Cookie 必须落进 persist:alimail 分区，
+//   交给系统浏览器会导致永远登不进邮箱窗口。
+function isEmailAuthUrl(url) {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'https:') return false
+    const h = u.hostname
+    // SSO 服务域整域属登录流程
+    if (h === 'mailsso.mxhichina.com' || h.endsWith('.mxhichina.com')) return true
+    if (h === 'qiye.aliyun.com' || h.endsWith('.aliyun.com')) {
+      const p = (u.pathname || '').toLowerCase()
+      return p.includes('/auth') || p.includes('/login') || p.includes('/sso')
+    }
+    return false
+  } catch (e) { return false }
+}
+
+// 是否允许在邮箱窗口内导航 / 弹窗。
+// ① 目标是登录/SSO 入口 → 放行；② 当前页正处于登录流程且目标仍在邮箱域 → 放行（登录回调）
+// ③ 其余一律返回 false（调用方外开系统浏览器）
+function shouldNavigateInEmailWindow(url) {
+  if (isEmailAuthUrl(url)) return true
+  try {
+    if (emailWindow && !emailWindow.isDestroyed()) {
+      const cur = emailWindow.webContents.getURL() || ''
+      if (isEmailAuthUrl(cur) && isEmailSite(url)) return true
+    }
+  } catch (e) {}
+  return false
+}
+
 // ─── 邮箱会话持久化：登录一次，关窗 / 整程序重启后免登 ───
 // Electron 的 persist: 分区虽会落盘，但在被强杀或某些退出路径下会丢；
 // 这里在「邮箱窗口隐藏 / 退出 / 定时」时把分区 Cookie 显式导出，启动时再写回，
@@ -3635,19 +3802,41 @@ function emailPartitionSession() {
 }
 // 仅凭已保存会话里是否存在「会话型」Cookie 粗略判断是否已登录：
 // 命中则直接打开邮箱主页（服务端凭 Cookie 续登），否则回退到登录入口页。
+// ★ 2026-12-15 修复：原先**只读** `email/alimail-session.json`，而该文件仅在
+//   「窗口隐藏 / 退出 / 定时 60s」时才写出。若登录后从未隐藏过窗口（或进程被强杀），
+//   分区里有 Cookie 但文件不存在 → 误判为"未登录" → 后台未读采集被错误跳过、角标不显示。
+//   现改为：文件缺失/为空时，回退读**分区 Cookie**（persist:alimail，与真实登录态同源）。
 function hasSavedEmailSession() {
   try {
-    if (!fs.existsSync(emailSessionFile())) return false
+    if (!fs.existsSync(emailSessionFile())) return hasEmailPartitionCookiesSync()
     let raw = fs.readFileSync(emailSessionFile(), 'utf8')
     if (raw.startsWith('enc:')) {
       if (safeStorage && safeStorage.isEncryptionAvailable()) raw = safeStorage.decryptString(Buffer.from(raw.slice(4), 'base64'))
-      else return false
+      else return hasEmailPartitionCookiesSync()
     }
     const cookies = JSON.parse(raw)
     // 只要存在「除长期设备信任 Cookie 之外」的任意阿里邮箱 Cookie，就视为已登录，
     // 直接进邮箱主页；避免写死具体会话 Cookie 名导致误判回退到登录页。
     const NON_SESSION = ['alimail_sso_device_id']
-    return Array.isArray(cookies) && cookies.some(c => !NON_SESSION.includes(c.name))
+    if (Array.isArray(cookies) && cookies.some(c => !NON_SESSION.includes(c.name))) return true
+    return hasEmailPartitionCookiesSync()
+  } catch (e) { return hasEmailPartitionCookiesSync() }
+}
+// 同步读分区 Cookie：Chromium 的 Cookies SQLite 未提供同步 API，这里只读文件做粗判。
+// 判定依据：分区 Cookie 库里是否出现阿里邮箱域名（有 → 历史登录过；无 → 从未登录）。
+// 局限：Cookie 可能已过期但仍留库（此时会打开主页、随后被服务端弹回登录页 —— 由
+//   检测到登录页时的失效提示兜底）。库文件被锁/损坏时保守返回 false（行为同改前）。
+function hasEmailPartitionCookiesSync() {
+  try {
+    const p = path.join(app.getPath('userData'), 'Partitions', 'alimail', 'Network', 'Cookies')
+    if (!fs.existsSync(p)) return false
+    // 只读前 256KB 足够覆盖 host_key 文本（SQLite 页内明文）
+    const fd = fs.openSync(p, 'r')
+    const buf = Buffer.alloc(262144)
+    const n = fs.readSync(fd, buf, 0, buf.length, 0)
+    fs.closeSync(fd)
+    const s = buf.slice(0, n).toString('latin1')
+    return /aliyun\.com|mxhichina\.com/i.test(s)
   } catch (e) { return false }
 }
 async function saveEmailSession() {
@@ -3693,16 +3882,234 @@ async function restoreEmailSession() {
   } catch (e) { console.error('[Mail] restoreEmailSession failed:', e) }
 }
 
-function openEmailWindow() {
+// ─── 邮箱登录态失效检测 + 提示（2026-12-15 需求）──────────────────
+// 背景：阿里 SSO 会话有服务端有效期，长时间不打开会跳注销页 —— 客户端无法阻止失效，
+//   能做的是「及时发现 + 及时告知」。
+// 检测：URL 落到 /auth/login、/logout 类页面 → 判定登录失效。
+// 提示：① 系统通知（点击 → 唤起邮箱窗口重登）；② 网页侧栏「邮箱」角标变红叹号。
+// 幂等：同一轮失效只提示一次，避免导航链上多次触发轰炸。
+let emailLoginExpiredNotified = false
+// 是否曾进入过邮箱业务页（= 确实登录过）。用于区分：
+//   · 无会话时首次打开 → 本来就落在登录页，**不算**失效，不提示
+//   · 登录过之后被弹回登录页 → 真失效，提示重登
+let emailWasLoggedIn = false
+
+function isEmailLoginPage(url) {
+  try {
+    const u = new URL(url)
+    const p = (u.pathname || '').toLowerCase()
+    return p.includes('/auth/login') || p.includes('/logout') || p.includes('/auth/logout')
+  } catch (e) { return false }
+}
+
+function pushEmailAuthExpiredToWeb(expired) {
+  if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+  try { mainPageWindow.webContents.send('email-auth-expired-changed', !!expired) } catch (e) {}
+}
+
+function notifyEmailLoginExpired() {
+  if (emailLoginExpiredNotified) return
+  emailLoginExpiredNotified = true
+  pushEmailAuthExpiredToWeb(true)
+  try {
+    if (!(Notification.isSupported && Notification.isSupported())) return
+    const n = new Notification({
+      title: '⚠️ 邮箱登录已过期',
+      body: '点击重新登录阿里企业邮箱',
+      silent: false,
+    })
+    n.on('click', () => {
+      try { openEmailWindow() } catch (e) {}
+    })
+    n.show()
+    console.log('[Mail] 登录失效提示已弹出')
+  } catch (e) { console.log('[Mail] 登录失效提示失败:', (e && e.message) || e) }
+}
+
+// 延长登录态：隐藏时定期刷新页面，让 SSO 自行续期 Cookie（能缓解但不能根治失效）。
+// 只在隐藏态做，避免打扰用户正在看的页面。
+let emailKeepaliveTimer = null
+const EMAIL_KEEPALIVE_MS = 10 * 60 * 1000
+
+function startEmailKeepalive() {
+  stopEmailKeepalive()
+  emailKeepaliveTimer = setInterval(() => {
+    if (!emailWindow || emailWindow.isDestroyed()) return
+    if (emailWindow.isVisible()) return  // 用户正看着，别刷新
+    try {
+      console.log('[Mail] 刷新隐藏邮箱页面以续期登录态')
+      emailWindow.webContents.reload()
+    } catch (e) {}
+  }, EMAIL_KEEPALIVE_MS)
+  if (emailKeepaliveTimer.unref) emailKeepaliveTimer.unref()
+}
+function stopEmailKeepalive() {
+  if (emailKeepaliveTimer) { clearInterval(emailKeepaliveTimer); emailKeepaliveTimer = null }
+}
+
+// 每次 URL 变化后调用：判定是否落在登录页（= 登录态失效）
+function checkEmailLoginState(url) {
+  if (!url) return
+  if (isEmailLoginPage(url)) {
+    // ★ 只有「曾经登录过」再落到登录页才算失效；
+    //   无会话时首次打开本就落在登录页，不算失效、不提示（否则一启动就误弹）。
+    if (!emailWasLoggedIn) {
+      console.log('[Mail] 首次进入登录页（此前无登录态），不作失效提示')
+      return
+    }
+    console.log('[Mail] 检测到登录/注销页 → 登录态失效:', url.slice(0, 80))
+    notifyEmailLoginExpired()
+  } else if (isEmailSite(url) && !isEmailAuthUrl(url)) {
+    // 进入邮箱业务页 = 仍登录（或刚重登成功）→ 记录已登录、撤销失效提示
+    emailWasLoggedIn = true
+    if (emailLoginExpiredNotified) {
+      emailLoginExpiredNotified = false
+      pushEmailAuthExpiredToWeb(false)
+      console.log('[Mail] 登录态已恢复，撤销失效提示')
+    }
+    // 成功进入业务页 → 顺手落盘会话，延长下次免登
+    try { saveEmailSession() } catch (e) {}
+  }
+}
+
+// ─── 邮箱「新邮件 → 桌面通知」 ───────────────────────────────
+// 背景：邮箱窗口是 sandbox:true + 无 preload 的外链壳（加载阿里企业邮箱网页版），
+//   原本没有任何未读抓取/通知逻辑（托盘注释却写"邮件未读也在这里"，实现从未接入）。
+// 方案（已实测）：主进程 webContents.executeJavaScript 在 sandbox:true 下依然可用，
+//   因此不需要加 preload 即可读到页面内未读数 —— 每 20s 轮询一次，优先读标题、
+//   标题无数字时回退扫 DOM 未读角标；未读数增长即弹原生桌面通知，点击聚焦邮箱窗。
+// 详见 docs/pm/W3-邮件桌面通知.md
+const EMAIL_POLL_MS = 20000
+// 2026-12-15 需求：按窗口可见性区分轮询频率 —— 可见时加快到 1s（用户正在看，角标要跟手），
+// 隐藏时维持 20s（省电/省流量）。「打开」判定 = 邮箱窗口可见（isVisible），非主页面聚焦。
+const EMAIL_POLL_MS_VISIBLE = 1000
+const EMAIL_POLL_MS_HIDDEN = 20000
+function currentEmailPollMs() {
+  try {
+    return (emailWindow && !emailWindow.isDestroyed() && emailWindow.isVisible())
+      ? EMAIL_POLL_MS_VISIBLE : EMAIL_POLL_MS_HIDDEN
+  } catch (e) { return EMAIL_POLL_MS_HIDDEN }
+}
+
+// 注入到邮箱页面的只读探针：**只读页面标题**，交给纯函数 evaluateUnreadProbe 解析
+// （见 lib/emailUnreadProbe.js）。返回：>=0 的明确未读数，或 null（不可信 → 调用方不得通知）。
+// ★ 保守模式（终验第 4 轮）：DOM 嗅探路径**已整体移除**——其三处误报（DOM 位数不对称 /
+//   「总·全部未读」语义 / 跨文件夹取 max）无法用正则收敛，且「无法可靠区分是哪个文件夹」
+//   是**根本性**缺陷（连单个 `unread-draft` 也会被当成收件箱未读）。按「宁可漏报，绝不误报」，
+//   本探针**只信标题**。功能的**边界**即：未读数**只能从标题获取**；标题不含未读数 → 返回 null → 不通知。
+// 只读取 title，不修改页面、不接触登录态，注入风险极低。
+const EMAIL_UNREAD_PROBE = `(() => {
+  try {
+    const title = document.title || '';
+    return (${evaluateUnreadProbe.toString()})({ title: title });
+  } catch (e) { return null; }
+})()`
+
+// 首次探测的 setTimeout 句柄：必须随 stopEmailUnreadWatch 一起清理，否则每次
+// did-finish-load 都会累积一个悬挂定时器（修复 C3）。
+let emailUnreadKickoffTimer = null
+
+function stopEmailUnreadWatch() {
+  if (emailUnreadTimer) { clearInterval(emailUnreadTimer); emailUnreadTimer = null }
+  if (emailUnreadKickoffTimer) { clearTimeout(emailUnreadKickoffTimer); emailUnreadKickoffTimer = null }
+}
+
+function startEmailUnreadWatch() {
+  stopEmailUnreadWatch()
+  // 频率随窗口可见性走：可见 1s / 隐藏 20s（见 currentEmailPollMs）
+  emailUnreadTimer = setInterval(() => { pollEmailUnread() }, currentEmailPollMs())
+  if (emailUnreadTimer.unref) emailUnreadTimer.unref()
+  // 首次稍延迟探测（等页面/SDK 就绪），建立基线不再弹通知
+  emailUnreadKickoffTimer = setTimeout(() => { emailUnreadKickoffTimer = null; pollEmailUnread() }, 6000)
+}
+
+async function pollEmailUnread() {
+  if (emailPollInFlight) return
+  if (!emailWindow || emailWindow.isDestroyed()) { stopEmailUnreadWatch(); applyEmailUnread(0); return }
+  const wc = emailWindow.webContents
+  emailPollInFlight = true
+  try {
+    const raw = await wc.executeJavaScript(EMAIL_UNREAD_PROBE, true)
+    // 探针约定：>=0 的整数 = 明确读数；null/undefined/NaN = 不可信（页面未就绪/登录页/无未读标记）
+    // 原则「宁可漏报，绝不误报」：不可信时**不更新任何状态、不触发通知**，等下一轮。
+    if (raw === null || raw === undefined || raw === '' || !isFinite(Number(raw))) {
+      console.log('[Mail] unread probe: 未取得可信未读数（跳过本轮，不通知）')
+      return
+    }
+    const count = Math.max(0, Math.floor(Number(raw)))
+    // 基线：第一次观测只记录，不通知（避免把历史未读当成"新邮件"轰炸）
+    if (emailUnreadSeen === null) {
+      emailUnreadSeen = count
+      emailNotifiedUnread = count
+      applyEmailUnread(count)
+      console.log('[Mail] unread baseline =', count)
+      return
+    }
+    emailUnreadSeen = count
+    applyEmailUnread(count)
+    // 仅在未读数「超过已通知水位」时通知一次，同一未读数不重复轰炸
+    if (count > emailNotifiedUnread) {
+      const delta = count - emailNotifiedUnread
+      emailNotifiedUnread = count
+      notifyNewMail(count, delta)
+    } else if (count < emailNotifiedUnread) {
+      // 未读被读掉：把水位下调，下次真正的新邮件仍能触发
+      emailNotifiedUnread = count
+    }
+  } catch (e) {
+    // executeJavaScript 失败（页面未就绪/上下文切换）不致命，下轮重试
+    console.log('[Mail] poll unread failed:', (e && e.message) || e)
+  } finally {
+    emailPollInFlight = false
+  }
+}
+
+// 新邮件桌面通知：点击即把邮箱窗口唤起/置前；复用原生 Notification（与应用内其它通知一致）
+function notifyNewMail(total, delta) {
+  try {
+    if (!(Notification.isSupported && Notification.isSupported())) return
+    const n = new Notification({
+      title: '📧 新邮件',
+      body: delta > 1 ? `收到 ${delta} 封新邮件（共 ${total} 封未读）` : `收到 1 封新邮件（共 ${total} 封未读）`,
+      silent: false,
+    })
+    n.on('click', () => {
+      try {
+        if (emailWindow && !emailWindow.isDestroyed()) {
+          if (emailWindow.isMinimized()) emailWindow.restore()
+          emailWindow.show()
+          emailWindow.focus()
+        } else {
+          openEmailWindow()
+        }
+      } catch (e) {}
+    })
+    n.show()
+    console.log('[Mail] new-mail notification | total=', total, '| delta=', delta)
+  } catch (e) { console.log('[Mail] notify failed:', (e && e.message) || e) }
+}
+
+/**
+ * 打开（或复用）邮箱窗口。
+ * @param {{ background?: boolean }} [opts]
+ *   background=true → 以隐藏方式创建（不抢焦点、不显示）。仅由启动时的
+ *   后台未读采集链路调用（见 ensureEmailBackgroundMail），用于让侧栏「邮箱」角标
+ *   在主程序一启动就有数据源；用户主动点击入口时一律不带该参数（按原行为 show）。
+ */
+function openEmailWindow(opts) {
+  const background = !!(opts && opts.background)
   if (emailWindow && !emailWindow.isDestroyed()) {
-    if (emailWindow.isVisible()) emailWindow.focus()
-    else emailWindow.show()
+    // 已存在：前台入口正常唤起；后台调用不做任何显示动作（避免退出时把窗口弹出来）
+    if (!background) {
+      if (emailWindow.isVisible()) emailWindow.focus()
+      else emailWindow.show()
+    }
     return
   }
   emailWindow = new BrowserWindow({
     width: 1180, height: 780,
     minWidth: 900, minHeight: 600,
-    show: true, frame: true, autoHideMenuBar: true,
+    show: !background, frame: true, autoHideMenuBar: true,
     backgroundColor: '#F6F8FA',
     title: '邮箱',
     partition: 'persist:alimail',
@@ -3711,6 +4118,10 @@ function openEmailWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 后台常驻时窗口是隐藏的：不关节流的话页面内定时器/回调会被降到 ~1 次/秒，
+      // 阿里邮箱页面自身的标题刷新会变慢，从而拖慢未读角标的更新。
+      // 仅影响这一个第三方外链窗口，不涉及主窗口/通知窗功耗。
+      backgroundThrottling: false,
     },
   })
   // 已保存会话则直接进邮箱主页（服务端凭 Cookie 续登，免输密码）；否则走登录入口页
@@ -3719,17 +4130,35 @@ function openEmailWindow() {
   } else {
     emailWindow.loadURL('https://qiye.aliyun.com/alimail/auth/login')
   }
-  // 页面内新开窗口 / 跳转统一交给系统默认浏览器，避免在主窗口内嵌外部站点
+  // 新邮件轮询：窗口创建即重置基线（避免复用旧未读数误报），页面就绪后开始
+  emailUnreadSeen = null
+  emailNotifiedUnread = 0
+  // 延长登录态：隐藏时定期刷新页面，让 SSO 自行续期 Cookie
+  startEmailKeepalive()
+  emailWindow.webContents.on('did-finish-load', () => {
+    startEmailUnreadWatch()
+    checkEmailLoginState(emailWindow.webContents.getURL())
+  })
+  // 页面内跳转（登录后进入邮箱主页）不重新触发 did-finish-load 时，也兜底起一次轮询
+  emailWindow.webContents.on('did-navigate-in-page', (e, url) => {
+    if (!emailUnreadTimer) startEmailUnreadWatch()
+    checkEmailLoginState(url)
+  })
+  emailWindow.webContents.on('did-navigate', (e, url) => { checkEmailLoginState(url) })
+  // 页面内新开窗口 / 跳转：默认一律外开系统浏览器（不顶掉邮箱页）
+  // 例外：登录/SSO 流程的弹窗必须在应用内完成（Cookie 要落进本窗口分区）
   emailWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
-      if (isEmailSite(url)) return { action: 'allow' } // SSO 弹窗 / 跳转在应用内完成，登录态才能落进本窗口
+      if (shouldNavigateInEmailWindow(url)) return { action: 'allow' }
       const u = new URL(url)
       if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:') shell.openExternal(url)
     } catch (e) {}
     return { action: 'deny' }
   })
   emailWindow.webContents.on('will-navigate', (e, url) => {
-    if (isEmailSite(url)) return // 允许在阿里邮箱及 SSO 子域（含 mailsso.mxhichina.com）内导航
+    // 只放行登录/SSO 流程；其余（含邮件正文里的阿里链接）一律外开系统浏览器，
+    // 避免当前窗口的邮箱主页被顶掉且无后退按钮可回。
+    if (shouldNavigateInEmailWindow(url)) return
     e.preventDefault()
     try { shell.openExternal(url) } catch (e2) {}
   })
@@ -3741,8 +4170,24 @@ function openEmailWindow() {
     }
   })
   // 隐藏（关窗）时把当前 SSO 会话落盘，确保下次/重启后能续登
-  emailWindow.on('hide', () => { saveEmailSession() })
-  emailWindow.on('closed', () => { emailWindow = null })
+  emailWindow.on('hide', () => {
+    saveEmailSession()
+    // 可见性变化 → 重建轮询定时器，切换到隐藏频率（20s）
+    if (emailUnreadTimer) startEmailUnreadWatch()
+  })
+  emailWindow.on('show', () => {
+    // 可见 → 切到 1s 高频轮询（用户正在看，角标要跟手）
+    if (emailUnreadTimer) startEmailUnreadWatch()
+  })
+  emailWindow.on('closed', () => {
+    emailWindow = null
+    // 窗口真关闭：停止轮询 + keepalive，并清零邮件未读（避免托盘残留一个永远不更新的未读数）
+    stopEmailUnreadWatch()
+    stopEmailKeepalive()
+    emailUnreadSeen = null
+    emailNotifiedUnread = 0
+    applyEmailUnread(0)
+  })
 }
 
 // 网页侧边栏「邮箱」入口 → 打开固定地址邮箱窗口
@@ -3750,6 +4195,46 @@ ipcMain.on('email:open-window', () => {
   console.log('[Mail] 网页侧边栏请求打开邮箱窗口')
   openEmailWindow()
 })
+
+// ─── 后台邮件未读采集（侧栏「邮箱」红点+数字的数据源）────────────────────
+// 需求：主页面左侧「邮箱」菜单要显示 红点 + 未读数。
+//
+// ⚠ 数据源约束（这是本功能的关键边界，勿绕过）：
+//   邮件未读数**唯一**来源是 `emailUnreadProbe` 解析阿里邮箱**页面标题**
+//   （保守模式：DOM 嗅探已因无法收敛的误报整体移除，见 docs/pm/W3-邮件桌面通知.md 第 8 节）。
+//   而该探针只能跑在「已加载的邮箱窗口」上 → **邮箱窗口不存活，未读数恒为 0，角标永不出现**。
+//   用户侧表现为「不主动打开邮箱就看不到角标」= 功能形同虚设。
+//   故此处按用户确认的方案，启动后在后台常驻一个**隐藏**的邮箱窗口，持续提供未读数。
+//
+// 代价与风险（如实列出）：
+//   1. 常驻一个隐藏的外链页面（阿里邮箱网页版），有额外内存/网络开销；已对该窗口设
+//      backgroundThrottling:false，隐藏时不过度节流。
+//   2. 依赖已保存的 SSO 会话（email/alimail-session.json）。没有会话时不启动后台窗口
+//      （避免白加载一次登录页），角标即不可用 —— 需用户先手动打开一次邮箱完成登录。
+//   3. 未读数口径完全继承 W3 的保守模式边界：标题不含未读数 → 恒 0（漏报，不误报）；
+//      未读 >999 亦漏报。
+//   4. 该窗口不再有「用户关窗即停轮询」的语义：窗口是程序自己开的，用户看到的只是隐藏/显示。
+let emailBgKickoffTimer = null
+
+function startEmailBackgroundMail() {
+  // 无已保存会话 → 不启动（否则加载登录页，永远解析不出未读，纯浪费）。
+  if (!hasSavedEmailSession()) {
+    console.log('[Mail] 无已保存邮箱会话，跳过后台未读采集（侧栏角标需先手动登录一次邮箱）')
+    return
+  }
+  // 等 restoreEmailSession() 把 Cookie 写回 alimail 分区后再建窗口，
+  // 否则窗口带着空分区去请求 → 落到登录页 → 本轮的基线就是错的。
+  if (emailBgKickoffTimer) clearTimeout(emailBgKickoffTimer)
+  emailBgKickoffTimer = setTimeout(() => {
+    emailBgKickoffTimer = null
+    if (isQuitting) return
+    if (emailWindow && !emailWindow.isDestroyed()) return
+    console.log('[Mail] 启动后台隐藏邮箱窗口（未读采集）')
+    openEmailWindow({ background: true })
+  }, 4000)
+  // 定时器不该拖住进程退出
+  if (emailBgKickoffTimer.unref) emailBgKickoffTimer.unref()
+}
 
 
 // 当前用户可见的下载记录（未登录 userId 为空时回退为全部，兼容旧行为）
@@ -3759,6 +4244,23 @@ function visibleDownloads() {
     : downloads.filter(d => d.userId === currentUser.userId)
 }
 // 广播下载列表给面板（剥离 item 引用，只发可序列化字段）
+// publicDownloadRecord：单条记录的「可序列化快照」—— 下载中心列表与「网页进度广播」共用。
+//   ⚠️ 必须剥掉 `item`（Electron DownloadItem 不可结构化克隆，直接发会抛错）。
+function publicDownloadRecord(d) {
+  if (!d) return null
+  const { item, ...rest } = d
+  return rest
+}
+// 把消息推给主页面（网页）。用途：下载进度就地显示在聊天文件消息里（2026-12-11 需求 3①）。
+//   ⚠️ 主窗口可能未就绪 / 正在导航，全部包 try 避免影响下载主流程。
+function broadcastToMainPage(msg) {
+  try {
+    if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+    const wc = mainPageWindow.webContents
+    if (!wc || wc.isDestroyed()) return
+    wc.send('mainpage-message', msg)
+  } catch (e) { /* 网页未就绪时忽略 */ }
+}
 function publicDownloads() {
   return visibleDownloads().map(({ item, ...rest }) => rest)
 }
@@ -3806,22 +4308,73 @@ ipcMain.handle('downloads:list', () => {
 })
 // 网页主动触发的下载（聊天文件等）：主窗口 downloadURL → will-download → 下载中心。
 // 与 <a target=_blank> 的区别：不经过窗口打开拦截（不会误开浏览器），且可携带 web 端真实文件名。
-ipcMain.handle('downloads:trigger-url', (e, payload) => {
+//
+// 返回值契约（2026-12-10 起，rmHfkG「聊天文件打开本地文件」）：
+//   · 成功 → { ok: true, id }：id 为**预分配**的下载记录 id，网页可用它调 downloads:open /
+//            downloads:open-when-complete 打开刚下载/已存在的本地文件。
+//   · 失败 → false：与旧契约一致（无效地址 / 主窗口不可用），保证老网页的 `typeof === boolean` 判定不误判成功。
+//   ⚠️ 老版本壳仍返回 boolean（true/false）——网页侧必须兼容两种返回（见 fileDownload.ts / openLocalFile.ts）。
+ipcMain.handle('downloads:trigger-url', async (e, payload) => {
   try {
     const url = payload && payload.url
     if (!url || !/^https?:/i.test(url)) return false
     if (!mainPageWindow || mainPageWindow.isDestroyed()) return false
+
+    // ★ 2026-12-11 需求（用户验收打回问题 1①）：「点击下载应打开选择目录系统弹窗，让用户选择下载的目录」。
+    //   旧行为：直接落盘到 `settingsStore.getDownloadDir()`（默认系统下载目录），**从不问用户**。
+    //   新行为：网页在「下载」动作上传 `askDir: true` → 这里先弹系统目录选择框；
+    //           用户选定 → 保存为该会话的下载目录（后续沿用）；取消 → **中止本次下载**（返回 canceled）。
+    //   ⚠️ 兼容性：不传 askDir（老网页 / 普通网页下载）时行为完全不变，仍是静默存默认目录。
+    if (payload.askDir) {
+      let defaultPath = settingsStore.getDownloadDir()
+      try { if (!defaultPath || !fs.existsSync(defaultPath)) defaultPath = app.getPath('downloads') } catch (e) {}
+      // 弹窗期间把主窗口的 alwaysOnTop 临时关掉，保证对话框浮在最上层可见可点
+      let restoreTop = false
+      try {
+        if (mainPageWindow.isAlwaysOnTop()) { mainPageWindow.setAlwaysOnTop(false); restoreTop = true }
+      } catch (e) {}
+      let res
+      try {
+        res = await dialog.showOpenDialog(mainPageWindow, {
+          title: '选择文件保存位置',
+          defaultPath,
+          buttonLabel: '保存到此处',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+      } catch (e2) {
+        // 有父窗口在 Windows 上偶发失败 → 退化为无父窗口再弹一次（与 downloads:pick-dir 同款兜底）
+        res = await dialog.showOpenDialog({
+          title: '选择文件保存位置',
+          defaultPath,
+          buttonLabel: '保存到此处',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+      }
+      if (restoreTop) { try { mainPageWindow.setAlwaysOnTop(true) } catch (e) {} }
+      if (!res || res.canceled || !res.filePaths || !res.filePaths.length) {
+        return { ok: false, canceled: true, reason: '用户取消了选择保存位置' }
+      }
+      const dir = res.filePaths[0]
+      try { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }) } catch (e3) {}
+      settingsStore.setDownloadDir(dir)
+      // 通知下载中心刷新目录展示
+      try { if (downloadsWindow && !downloadsWindow.isDestroyed()) downloadsWindow.webContents.send('downloads-dir-changed', dir) } catch (e4) {}
+    }
+
     if (pendingDownloadNames.size > 50) pendingDownloadNames.clear() // 防泄漏：只认最近发起的一批
-    pendingDownloadNames.set(url, sanitizeDlName(payload.fileName) || undefined)
+    // 预分配记录 id：will-download 命中时复用同一 id，网页据返回值即可定位记录。
+    const id = 'dl-' + (++downloadSeq)
+    pendingDownloadNames.set(url, { fileName: sanitizeDlName(payload.fileName) || undefined, downloadId: id })
     mainPageWindow.webContents.downloadURL(url)
-    return true
+    return { ok: true, id }
   } catch (err) { console.warn('[Download] trigger-url 失败:', err && err.message); return false }
 })
 ipcMain.handle('downloads:current-user', () => ({
   userId: (currentUser && currentUser.userId) || '',
   userName: (currentUser && currentUser.userName) || '',
 }))
-ipcMain.handle('downloads:open', (e, id) => {
+// 用系统默认程序打开某条下载记录对应的本地文件（downloads:open / open-when-complete 共用）。
+function openDownloadRecord(id) {
   const d = downloads.find(x => x.id === id)
   if (!d) return { ok: false, reason: '下载记录不存在' }
   if (!d.savePath || !fs.existsSync(d.savePath)) {
@@ -3834,7 +4387,25 @@ ipcMain.handle('downloads:open', (e, id) => {
       .then(err => err ? { ok: false, reason: err } : { ok: true })
       .catch(e2 => ({ ok: false, reason: String((e2 && e2.message) || e2) }))
   } catch (e2) { return { ok: false, reason: String((e2 && e2.message) || e2) } }
+}
+ipcMain.handle('downloads:open', (e, id) => openDownloadRecord(id))
+// 「下载完成后再打开」：点聊天文件气泡一次即成 —— 未下载先下载，落地后再用默认程序打开。
+//   · 记录尚未建（竞态）→ **轮询等待**记录出现（≤ recordAppearTimeoutMs≈2s），仍无才报「下载记录不存在」
+//   · 已完成 → 立即打开
+//   · 进行中 → 挂 done/updated 监听，完成即打开；中断/取消则失败
+//   · 失败/取消态 → 直接失败
+// 返回 Promise，网页 await 即可拿到最终结果。**加超时兜底**（见 lib/openWhenComplete.js）：
+//   · 无进展(stallTimeoutMs≈45s) / 总时长达标(totalTimeoutMs≈10min) → 返回 { ok:false, stillDownloading:true }
+//     —— **不报失败**：大文件可能只是慢，报失败不准确；让网页提示「下载进行中，可在下载中心查看」。
+//   · 超时路径会清理 done/updated 监听与全部定时器，避免泄漏。
+// 实现抽到 lib/openWhenComplete.js（纯逻辑 + 依赖注入），可被 scripts/verify-open-when-complete.js 单测。
+const openWhenComplete = createOpenWhenComplete({
+  findRecord: (id) => downloads.find(x => x.id === id),
+  openRecord: (id) => openDownloadRecord(id),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (t) => clearTimeout(t),
 })
+ipcMain.handle('downloads:open-when-complete', (e, id) => openWhenComplete(id))
 ipcMain.handle('downloads:open-folder', (e, id) => {
   const d = downloads.find(x => x.id === id)
   if (!d) return { ok: false, reason: '下载记录不存在' }
@@ -3904,6 +4475,122 @@ ipcMain.handle('downloads:pick-dir', async () => {
     return { ok: false, reason: String((err && err.message) || err) }
   }
 })
+
+// 按文件 URL 查最近一条下载记录（2026-12-11 需求：聊天文件消息要显示「打开文件 / 打开文件夹」）。
+//
+// 用途：网页侧渲染文件卡片时，要判断「这个文件是否已下载过」——已下载才显示两个按钮。
+// 匹配口径：优先用 `trigger-url` 时预分配的 id（网页端自己存），无 id 时按 `rec.url` 全等匹配。
+// ⚠️ 只返回**可访问**的记录快照（不含 item 引用），且不暴露本地路径以外的信息。
+ipcMain.handle('downloads:find-by-url', (e, payload) => {
+  const url = String((payload && payload.url) || '')
+  const id = String((payload && payload.id) || '')
+  if (!url && !id) return { ok: false, reason: 'missing url/id' }
+  const rec = id
+    ? downloads.find((x) => x.id === id)
+    : downloads.find((x) => x.url === url)
+  if (!rec) return { ok: false, reason: 'not-found' }
+  // 文件若已被移动/删除，则不算「可打开」
+  let exists = false
+  try { exists = !!rec.savePath && fs.existsSync(rec.savePath) } catch (e2) {}
+  return {
+    ok: true,
+    record: {
+      id: rec.id,
+      filename: rec.filename,
+      savePath: rec.savePath,
+      state: rec.state,
+      downloaded: rec.state === 'completed' && exists,
+      exists,
+    },
+  }
+})
+// 按文件 URL 查**全部**匹配的下载记录（2026-12-11 需求 3③④）。
+//
+// 与 `downloads:find-by-url` 的区别：后者只回一条（用于「是否已下载」判定），
+// 本接口回**数组**（按时间倒序），用于：
+//   · 3③ 用户切走会话 / 重启客户端后，仍能从历史记录里找到该文件并打开；
+//   · 3④ 同一条文件消息被多次下载时，列出全部可打开的本地副本。
+// 匹配口径：`url` 全等；另支持 `savedName` 按文件名兜底匹配（源 URL 带签名参数会变，
+//   而文件名稳定 —— 这是「重启后仍能对上记录」的关键）。
+ipcMain.handle('downloads:find-all-by-url', (e, payload) => {
+  const url = String((payload && payload.url) || '')
+  const savedName = String((payload && payload.savedName) || '')
+  if (!url && !savedName) return { ok: false, reason: 'missing url/savedName', records: [] }
+  const hit = downloads.filter((d) => {
+    if (!d) return false
+    if (url && d.url === url) return true
+    // 文件名兜底：去掉同名序号后缀 ` (1)` 再比，容忍重名下载
+    if (savedName) {
+      const base = String(d.filename || '').replace(/\s*\(\d+\)(?=\.[^.]+$)/, '')
+      if (base && base === savedName) return true
+    }
+    return false
+  })
+  const records = hit
+    .map((d) => {
+      let exists = false
+      try { exists = !!d.savePath && fs.existsSync(d.savePath) } catch (e2) {}
+      return {
+        id: d.id, filename: d.filename, savePath: d.savePath, state: d.state,
+        downloaded: d.state === 'completed' && exists, exists,
+      }
+    })
+    // 可打开的排前面（已完成且文件在磁盘），再按记录顺序（downloads 已是最新在前）
+    .sort((a, b) => Number(b.downloaded) - Number(a.downloaded))
+  return { ok: true, records }
+})
+
+// ─── 聊天文件「本地原文件」IPC（2026-12-12 需求二.1）────────────────────
+// 用户要求：自己上传发送的图片/文件/音频/视频，本机已有原文件 → 点消息**直接打开**，
+//          不该先下载再打开。网页端在发送时用 `webUtils.getPathForFile(file)` 拿到
+//          绝对路径并登记到这里（持久化），之后点击即可直接 shell.openPath。
+ipcMain.handle('localfile:remember', (e, payload) => {
+  try {
+    const keys = (payload && payload.keys) || []
+    const localPath = String((payload && payload.path) || '')
+    if (!localPath) return { ok: false, reason: '缺少本地路径' }
+    const r = settingsStore.rememberLocalFile(keys, localPath)
+    return r
+  } catch (err) {
+    return { ok: false, reason: String((err && err.message) || err) }
+  }
+})
+
+ipcMain.handle('localfile:resolve', (e, payload) => {
+  try {
+    const keys = (payload && payload.keys) || []
+    return settingsStore.resolveLocalFile(keys)
+  } catch (err) {
+    return { ok: false, path: '', exists: false, reason: String((err && err.message) || err) }
+  }
+})
+
+/** 直接用系统默认程序打开一个本地路径（不经过下载中心） */
+ipcMain.handle('localfile:open', async (e, localPath) => {
+  const p = String(localPath || '')
+  if (!p) return { ok: false, reason: '缺少路径' }
+  try {
+    if (!fs.existsSync(p)) return { ok: false, reason: '文件已不存在（可能已被移动或删除）', missing: true }
+    const err = await shell.openPath(p)
+    return err ? { ok: false, reason: err } : { ok: true }
+  } catch (err) {
+    return { ok: false, reason: String((err && err.message) || err) }
+  }
+})
+
+/** 打开本地路径所在目录并选中该文件 */
+ipcMain.handle('localfile:show-in-folder', (e, localPath) => {
+  const p = String(localPath || '')
+  if (!p) return { ok: false, reason: '缺少路径' }
+  try {
+    if (!fs.existsSync(p)) return { ok: false, reason: '文件已不存在', missing: true }
+    shell.showItemInFolder(p)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, reason: String((err && err.message) || err) }
+  }
+})
+
 
 //\ ───\ Workbench\ window\ \(个人工作台：四象限\ \+\ 日历\)\ ──────
 function openWorkbenchWindow() {

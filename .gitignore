@@ -22,5 +22,22 @@ p12/
 # 本地/CI 首次构建前执行：python scripts/fetch-vendor.py
 vendor/
 
-# 本地产测用独立 userData（Electron 升级试验等）
+# ── 测试/调试运行时产物（可再生，不入库；物理文件本地保留）──
+# PM 验收环境独立 userData
+.pm-userdata/
+# W3 邮件通知测试用的隔离子进程 userData
+.email-notify-test/
+# 探测/调试产物（根目录下划线前缀）
+_pw_profile*/
+_sso.html
+_wmclose.ps1
+_sendclose.ps1
+_enumwin.ps1
+_*.png
+_*.log
+_*.txt
+test-results/
+tmp-e2e/
+
+# 本地产测用独立 userData（Electron 44 试验）
 .test-userdata/

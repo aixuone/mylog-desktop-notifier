@@ -1,7 +1,7 @@
 // preload.js - Preload script (secure IPC bridge)
 // Call & toast windows use this to safely communicate with the main process
 
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 console.log('[Preload] Loaded')
 
@@ -89,8 +89,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ─── Settings window ─────────────────────────
   /** 读取全部设置（invoke，返回 { settings, presets, names, localRingtones, contacts }） */
   settingsLoad: () => ipcRenderer.invoke('settings-load'),
-  /** 局部保存设置 */
-  settingsSave: (partial) => ipcRenderer.send('settings-save', partial),
+  /**
+   * 局部保存设置。
+   * ⚠️ 2026-12-11 由 send 改 invoke：截图快捷键保存后需把**实际生效的 accel**
+   *    回传给设置面板（用户设的键若被占用会自动回退候选键，必须如实回显）。
+   *    旧调用方 `api.settingsSave(partial)` 不取返回值，改为 invoke 对它们无影响。
+   */
+  settingsSave: (partial) => ipcRenderer.invoke('settings-save', partial),
   /** 删除指定联系人的专属铃声设置（真正移除 key，区别于合并式 settingsSave） */
   removeContactRingtone: (cid) => ipcRenderer.send('settings-remove-contact', cid),
   /** 立即把主页面窗口刷新为指定地址（应用主页地址按钮） */
@@ -159,10 +164,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ─── Downloads (下载中心：任务列表 / 打开文件 / 打开所在目录) ──
   /** 拉取下载任务列表 */
   downloadsList: () => ipcRenderer.invoke('downloads:list'),
-  /** 网页触发下载进下载中心（绕过 <a target=_blank> 的跨域 download 属性失效问题），可携带真实文件名 */
-  downloadFile: (url, fileName) => ipcRenderer.invoke('downloads:trigger-url', { url, fileName }),
+  /**
+   * 网页触发下载进下载中心（绕过 <a target=_blank> 的跨域 download 属性失效问题），可携带真实文件名。
+   * @param opts.askDir 2026-12-11 新增：true = 先弹系统「选择保存位置」对话框，用户选定后再下载；
+   *                    用户取消时返回 { ok:false, canceled:true }，本次下载中止。
+   *                    省略（老调用方）= 行为不变，静默存到已配置的下载目录。
+   */
+  downloadFile: (url, fileName, opts) =>
+    ipcRenderer.invoke('downloads:trigger-url', Object.assign({ url, fileName }, opts || {})),
   /** 用系统默认程序打开已下载文件 */
   downloadsOpen: (id) => ipcRenderer.invoke('downloads:open', id),
+  /** 下载完成后用系统默认程序打开（未下载则先下载）：网页点文件气泡「一次点击=下载+打开」 */
+  downloadsOpenWhenComplete: (id) => ipcRenderer.invoke('downloads:open-when-complete', id),
   /** 打开文件所在目录并选中该文件 */
   downloadsOpenFolder: (id) => ipcRenderer.invoke('downloads:open-folder', id),
   /** 用系统默认浏览器打开原始 URL 重新下载 */
@@ -177,6 +190,48 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloadsPickDir: () => ipcRenderer.invoke('downloads:pick-dir'),
   /** 订阅下载目录变更（主进程更改后推送新路径） */
   onDownloadsDirChanged: (callback) => ipcRenderer.on('downloads-dir-changed', (_, dir) => callback(dir)),
+  /**
+   * 按 URL / id 查最近一条下载记录（2026-12-11 需求：文件消息卡片显示「打开文件 / 打开文件夹」）。
+   * @returns {Promise<{ok:boolean, record?:{id,filename,savePath,state,downloaded,exists}, reason?:string}>}
+   *   downloaded=true 表示「已完成且文件仍在磁盘」→ 卡片才显示两个按钮
+   */
+  downloadsFindByUrl: (payload) => ipcRenderer.invoke('downloads:find-by-url', payload),
+  /** 按 URL 查**全部**匹配记录（一个文件可能被下载多次）；用于「跨会话/重启后仍可打开」 */
+  downloadsFindAllByUrl: (payload) => ipcRenderer.invoke('downloads:find-all-by-url', payload),
+
+  // ─── 聊天文件「本地原文件」（2026-12-12 需求二.1）────────────────────
+  /**
+   * 取用户在网页里选中文件的**本地绝对路径**（Electron webUtils）。
+   * 仅对自己上传发送的文件有效（此时文件就在本机）；接收方拿不到，属预期。
+   * @returns {string} 绝对路径；拿不到（非桌面壳 / 非本地文件）返回 ''
+   */
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || ''
+    } catch (e) {
+      return ''
+    }
+  },
+  /**
+   * 登记「消息 → 本地原文件路径」（持久化，重启后仍有效）。
+   * @param {{ keys: string[], path: string }} payload keys 可含消息 ID 与远端 URL
+   */
+  localFileRemember: (payload) => ipcRenderer.invoke('localfile:remember', payload),
+  /**
+   * 查本地原文件路径。
+   * @returns {Promise<{ok:boolean, path:string, exists:boolean}>} exists=false → 调用方回退到下载
+   */
+  localFileResolve: (keys) => ipcRenderer.invoke('localfile:resolve', { keys }),
+  /** 直接用系统默认程序打开本地路径 */
+  localFileOpen: (path) => ipcRenderer.invoke('localfile:open', path),
+  /** 打开本地路径所在目录并选中 */
+  localFileShowInFolder: (path) => ipcRenderer.invoke('localfile:show-in-folder', path),
+  /**
+   * 订阅「主进程推给网页」的消息（2026-12-11 新增）。
+   * 当前用途：`{ type:'DOWNLOAD_PROGRESS', payload:<下载记录快照> }` ——
+   *   下载进度就地显示在聊天文件消息里（用户要求：不再弹下载中心窗口）。
+   */
+  onMainPageMessage: (callback) => ipcRenderer.on('mainpage-message', (_, msg) => callback(msg)),
   /** 订阅下载列表实时变化（进度/状态） */
   onDownloadsChanged: (callback) => ipcRenderer.on('downloads-changed', (_, list) => callback(list)),
   /** 获取当前登录用户（用于下载记录归属显示） */
@@ -203,6 +258,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTitlebarUser: (callback) => ipcRenderer.on('titlebar-user', (_, data) => callback(data)),
   /** 接收主进程转发的桌面标题栏快捷操作（网页侧 desktop-notifier.ts 需注册处理） */
   onQuickAction: (callback) => ipcRenderer.on('quick-action', (_, action) => callback(action)),
+  /**
+   * 订阅「主窗口是否真的有焦点」（布尔值）。
+   * ⚠️ 网页自己的 `document.hasFocus()` 在 Electron 壳里不可靠（被遮挡但仍是活动窗口时返回 true），
+   * 「失焦不该自动标已读」这类判断必须以主进程 `win.on('focus'/'blur')` 为准。
+   */
+  onWindowFocus: (callback) => ipcRenderer.on('window-focus', (_, focused) => callback(focused)),
 
   // ─── Workbench window ─────────────────────────
   /** 加载工作台任务数据 */
@@ -245,6 +306,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ─── 邮箱（阿里云邮箱网页版入口）──────────
   /** 网页侧边栏「邮箱」入口：请求主进程打开阿里云邮箱网页窗口（与托盘「邮箱」同源） */
   openEmailWindow: () => ipcRenderer.send('email:open-window'),
+  /**
+   * 订阅「邮件未读数」（侧栏「邮箱」菜单红点+数字的数据源，主进程解析阿里邮箱页面标题得出）。
+   * 语义：0 = 无未读 / 未取得可信读数（保守模式，拿不到数字时不猜）；
+   *       n>0 = n 封未读。
+   * 触发时机：数值变化时推送 + 页面每次加载完成补推一次当前值（不会漏初值）。
+   */
+  onEmailUnread: (callback) => ipcRenderer.on('email-unread-changed', (_, count) => callback(count)),
+  /**
+   * 订阅「邮箱登录态是否失效」（侧栏「邮箱」角标变红叹号的数据源）。
+   * 语义：true = 登录已过期，需重登；false = 正常。
+   */
+  onEmailAuthExpired: (callback) => ipcRenderer.on('email-auth-expired-changed', (_, expired) => callback(!!expired)),
 
   // ─── Clipboard (复制图片到系统剪贴板) ──────────
   /** 将图片字节写入系统剪贴板（主进程原生 clipboard.writeImage），供粘贴到钉钉 / 其他会话 */
