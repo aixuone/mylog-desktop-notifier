@@ -1767,8 +1767,14 @@ app.whenReady().then(() => {
     appLog.log('Log', 'file=' + logInfo.file)
   } catch (e) {}
 
-  // 邮箱：启动时恢复上次登录的 SSO 会话 Cookie（重启免登），并定时兜底保存
-  restoreEmailSession()
+  // 邮箱：启动时恢复上次登录的 SSO 会话 Cookie（重启免登），并定时兜底保存。
+  // ★ 必须保存 Promise 句柄：后台邮箱窗口要等这次恢复真正写完分区再创建，
+  //   否则窗口会带空分区发起请求 → 落到登录页 → 未读基线错、侧栏显示断开。
+  //   旧实现用「固定 4s 猜测」绕过该竞态，冷启动磁盘慢时会踩空（见 docs/pm/W52）。
+  emailSessionRestored = Promise.race([
+    Promise.resolve(restoreEmailSession()),
+    new Promise((res) => setTimeout(res, 8000)),
+  ])
   const emailSaveTimer = setInterval(() => { saveEmailSession() }, 60000)
   if (emailSaveTimer.unref) emailSaveTimer.unref()
 
@@ -3947,7 +3953,15 @@ async function restoreEmailSession() {
       if (typeof c.expirationDate === 'number') details.expirationDate = c.expirationDate
       try { await ses.cookies.set(details) } catch (e2) {}
     }
-    console.log('[Mail] restored email session cookies:', cookies.length)
+    // 回读分区 Cookie 数：restore 的写入是异步 cookies.set()，只有回读成功才算真的落地。
+    // 该数字会进日志，排查「开机后邮箱掉登录」时先看这一行。
+    try {
+      const inPartition = await ses.cookies.get({})
+      const alimail = inPartition.filter(c => /aliyun\.com|mxhichina\.com/i.test(c.domain || ''))
+      console.log('[Mail] restored email session cookies:', cookies.length, '| 分区实际存量:', alimail.length)
+    } catch (e3) {
+      console.log('[Mail] restored email session cookies:', cookies.length, '| 回读失败:', (e3 && e3.message) || e3)
+    }
   } catch (e) { console.error('[Mail] restoreEmailSession failed:', e) }
 }
 
@@ -4486,25 +4500,25 @@ ipcMain.on('email:open-window', () => {
 //      未读 >999 亦漏报。
 //   4. 该窗口不再有「用户关窗即停轮询」的语义：窗口是程序自己开的，用户看到的只是隐藏/显示。
 let emailBgKickoffTimer = null
+// 启动时 restoreEmailSession() 的 Promise（带超时兜底）；后台邮箱窗口等它完成后再创建，避免竞态
+let emailSessionRestored = null
 
 function startEmailBackgroundMail() {
-  // 无已保存会话 → 不启动（否则加载登录页，永远解析不出未读，纯浪费）。
-  if (!hasSavedEmailSession()) {
-    console.log('[Mail] 无已保存邮箱会话，跳过后台未读采集（侧栏角标需先手动登录一次邮箱）')
-    return
-  }
-  // 等 restoreEmailSession() 把 Cookie 写回 alimail 分区后再建窗口，
-  // 否则窗口带着空分区去请求 → 落到登录页 → 本轮的基线就是错的。
-  if (emailBgKickoffTimer) clearTimeout(emailBgKickoffTimer)
-  emailBgKickoffTimer = setTimeout(() => {
-    emailBgKickoffTimer = null
-    if (isQuitting) return
-    if (emailWindow && !emailWindow.isDestroyed()) return
-    console.log('[Mail] 启动后台隐藏邮箱窗口（未读采集）')
-    openEmailWindow({ background: true })
-  }, 4000)
-  // 定时器不该拖住进程退出
-  if (emailBgKickoffTimer.unref) emailBgKickoffTimer.unref()
+  if (emailBgKickoffTimer) { clearTimeout(emailBgKickoffTimer); emailBgKickoffTimer = null }
+  // 等 restoreEmailSession() 真正把 Cookie 写回 alimail 分区后再建窗口（不再用固定 4s 猜测），
+  // 否则窗口带着空分区去请求 → 落到登录页 → 本轮的基线就是错的、邮箱进不去。
+  Promise.resolve(emailSessionRestored)
+    .then(() => {
+      if (isQuitting) return
+      if (!hasSavedEmailSession()) {
+        console.log('[Mail] 无已保存邮箱会话，跳过后台未读采集（侧栏角标需先手动登录一次邮箱）')
+        return
+      }
+      if (emailWindow && !emailWindow.isDestroyed()) return
+      console.log('[Mail] 启动后台隐藏邮箱窗口（未读采集）')
+      openEmailWindow({ background: true })
+    })
+    .catch((e) => console.log('[Mail] 会话恢复等待失败:', (e && e.message) || e))
 }
 
 
