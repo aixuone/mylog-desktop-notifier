@@ -323,6 +323,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * 语义：true = 已连接（登录着）；false = 断开（未登录/登录失效）。
    */
   onEmailConnection: (callback) => ipcRenderer.on('email-connection-changed', (_, connected) => callback(!!connected)),
+  /** 主动拉取当前邮箱状态（连接/未读/失效）：layout 重挂载后校正侧栏角标 */
+  getEmailWebState: () => ipcRenderer.invoke('email:get-web-state'),
 
   // ─── Clipboard (复制图片到系统剪贴板) ──────────
   /** 将图片字节写入系统剪贴板（主进程原生 clipboard.writeImage），供粘贴到钉钉 / 其他会话 */

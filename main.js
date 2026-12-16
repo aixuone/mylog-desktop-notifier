@@ -3982,6 +3982,14 @@ function pushEmailConnectionToWeb() {
   try { mainPageWindow.webContents.send('email-connection-changed', isEmailConnected()) } catch (e) {}
 }
 
+// 网页侧主动拉取邮箱状态（连接/未读/失效）：web 的 layout 会随路由重挂载（如打开图片预览再返回），
+// 本地 ref 被重置为默认值(false/0)，而主进程 did-finish-load 补推可能早于订阅注册 → 角标误显示「断开」。
+// 由渲染层订阅后 invoke 一次，以主进程权威状态为准。
+function getEmailWebState() {
+  return { connected: isEmailConnected(), unread: Math.max(0, Number(emailUnread) || 0), authExpired: !!emailLoginExpiredNotified }
+}
+ipcMain.handle('email:get-web-state', () => getEmailWebState())
+
 function notifyEmailLoginExpired() {
   if (emailLoginExpiredNotified) return
   emailLoginExpiredNotified = true
@@ -4228,9 +4236,12 @@ function openEmailWindow(opts) {
     show: !background, frame: true, autoHideMenuBar: true,
     backgroundColor: '#F6F8FA',
     title: '邮箱',
-    partition: 'persist:alimail',
     icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.ico')),
     webPreferences: {
+      // ★ partition 必须放在 webPreferences 里（BrowserWindow 顶层没有该选项，写了会被忽略 →
+      //   邮箱窗口落进默认 session，与 emailPartitionSession() 的 persist:alimail 不是同一个 →
+      //   会话备份文件永远写不出、Cookie 盘点错分区）。
+      partition: 'persist:alimail',
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -4294,6 +4305,8 @@ function openEmailWindow(opts) {
   emailWindow.on('show', () => {
     // 可见 → 切到 1s 高频轮询（用户正在看，角标要跟手）
     if (emailUnreadTimer) startEmailUnreadWatch()
+    // 显示时按当前 URL 复核一次登录态：邮箱明明已登录但侧栏/状态没同步时立即纠正
+    try { checkEmailLoginState(emailWindow.webContents.getURL()) } catch (e) {}
   })
   emailWindow.on('closed', () => {
     emailWindow = null
@@ -4311,6 +4324,10 @@ ipcMain.on('email:open-window', () => {
   console.log('[Mail] 网页侧边栏请求打开邮箱窗口')
   closeEmailToast()
   openEmailWindow()
+  // 用户点开邮箱入口时按窗口当前 URL 复核一次登录态，顺带纠正主页面侧栏的连接/断开显示
+  try {
+    if (emailWindow && !emailWindow.isDestroyed()) checkEmailLoginState(emailWindow.webContents.getURL())
+  } catch (e) {}
 })
 
 // ─── 后台邮件未读采集（侧栏「邮箱」红点+数字的数据源）────────────────────
