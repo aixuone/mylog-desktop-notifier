@@ -4438,7 +4438,9 @@ function createWarmWindow() {
 /** 预热：常驻 1 个（已存在则不重复） */
 function warmUpPreview() {
   if (warmPreviewWin && !warmPreviewWin.isDestroyed()) return
+  const entry = previewEntryUrl()
   warmPreviewWin = createWarmWindow()
+  console.log('[Preview] 预热窗已创建 | entry=' + entry + ' | ok=' + !!warmPreviewWin)
 }
 /** 取用预热窗并导航到目标页；取用后立即补一个新的 */
 function takeWarmOrCreate(url) {
