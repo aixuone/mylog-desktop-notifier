@@ -101,6 +101,8 @@ let workbenchWindow = null     // 个人工作台窗口单例
 let downloadsWindow = null     // 下载中心面板窗口单例
 let boardOverlayWindow = null  // 画板「真·OS 全屏」透明覆盖窗口单例
 let emailWindow = null         // 邮箱窗口单例
+let emailToastWindow = null    // 新邮件应用内提示弹窗（toast，2s 自动消失；2026-12-16 取代系统 Notification）
+let emailToastTimer = null     // 新邮件提示自动关闭定时器
 // 邮箱「新邮件」轮询状态（详见 docs/pm/W3-邮件桌面通知.md）
 let emailUnread = 0            // 邮箱窗口解析出的未读邮件数（0=无/未知），并入托盘未读
 let emailUnreadSeen = null     // 上次观测到的未读数（null=尚未建立基线，首次观测不通知）
@@ -1852,6 +1854,14 @@ app.whenReady().then(() => {
       try {
         require('http').createServer((req, res) => {
           if (req.url === '/capture') { try { screenshot.triggerCapture() } catch (e) {} res.end('ok') }
+          else if (req.url && req.url.indexOf('/email-toast') === 0) {
+            // /email-toast?total=3&delta=1 触发新邮件应用内提示（仅自动化验证用）
+            try {
+              const q = new URL('http://x' + req.url).searchParams
+              notifyNewMail(Number(q.get('total')) || 1, Number(q.get('delta')) || 1)
+            } catch (e) {}
+            res.end('ok')
+          }
           else res.end('no')
         }).listen(19800, '127.0.0.1', () => console.log('[Test44] trigger http://127.0.0.1:19800/capture'))
       } catch (e) { console.warn('[Test44] trigger 启动失败', e && e.message) }
@@ -1942,6 +1952,7 @@ app.on('before-quit', () => {
   if (callWindow && !callWindow.isDestroyed()) { callWindow.destroy(); callWindow = null }
   if (meetingWindow && !meetingWindow.isDestroyed()) { meetingWindow.destroy(); meetingWindow = null }
   if (toastWindow && !toastWindow.isDestroyed()) { toastWindow.destroy(); toastWindow = null }
+  try { closeEmailToast() } catch (e) {}
   if (settingsWindow && !settingsWindow.isDestroyed()) { settingsWindow.destroy(); settingsWindow = null }
   if (workbenchWindow && !workbenchWindow.isDestroyed()) { workbenchWindow.destroy(); workbenchWindow = null }
 })
@@ -4130,29 +4141,68 @@ async function pollEmailUnread() {
   }
 }
 
-// 新邮件桌面通知：点击即把邮箱窗口唤起/置前；复用原生 Notification（与应用内其它通知一致）
+// 新邮件桌面提示：走应用内 toast 弹窗（非 Electron 原生系统通知）
+// 规则（2026-12-16 张旭男）：标题 = e日志 ICON + 「您收到一封新邮件」；显示 2 秒后自动消失；
+// 点击弹窗 → 唤起/置前邮箱窗口（toast 自身立即关闭）；不抢焦点（showInactive）。
+const EMAIL_TOAST_MS = 2000
+const EMAIL_TOAST_W = 340
+const EMAIL_TOAST_H = 82
+
+function closeEmailToast() {
+  if (emailToastTimer) { clearTimeout(emailToastTimer); emailToastTimer = null }
+  if (emailToastWindow && !emailToastWindow.isDestroyed()) {
+    try { emailToastWindow.destroy() } catch (e) {}
+  }
+  emailToastWindow = null
+}
+
 function notifyNewMail(total, delta) {
   try {
-    if (!(Notification.isSupported && Notification.isSupported())) return
-    const n = new Notification({
-      title: '📧 新邮件',
-      body: delta > 1 ? `收到 ${delta} 封新邮件（共 ${total} 封未读）` : `收到 1 封新邮件（共 ${total} 封未读）`,
-      silent: false,
+    // 连发/刷新：先关旧弹窗，重新计时
+    closeEmailToast()
+    const margin = 20
+    const wa = screen.getPrimaryDisplay().workArea
+    let x = wa.x + wa.width - EMAIL_TOAST_W - margin
+    let y = wa.y + wa.height - EMAIL_TOAST_H - margin
+    // 若通知中心（消息提醒）正在显示，本弹窗叠在它上方，避免互相遮挡
+    try {
+      const nc = notificationCenter && typeof notificationCenter.getWindowState === 'function' ? notificationCenter.getWindowState() : null
+      if (nc && nc.exists && nc.visible && nc.bounds) {
+        const aboveY = nc.bounds.y - EMAIL_TOAST_H - 10
+        if (aboveY >= wa.y) y = aboveY
+      }
+    } catch (e) {}
+    emailToastWindow = new BrowserWindow({
+      width: EMAIL_TOAST_W,
+      height: EMAIL_TOAST_H,
+      x,
+      y,
+      show: false,
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      focusable: false,
+      backgroundColor: '#00000000',
+      webPreferences: makeWebPrefs(),
     })
-    n.on('click', () => {
-      try {
-        if (emailWindow && !emailWindow.isDestroyed()) {
-          if (emailWindow.isMinimized()) emailWindow.restore()
-          emailWindow.show()
-          emailWindow.focus()
-        } else {
-          openEmailWindow()
-        }
-      } catch (e) {}
+    try { emailToastWindow.setAlwaysOnTop(true, 'screen-saver') } catch (e) {}
+    emailToastWindow.loadFile(path.join(__dirname, 'src', 'email-toast.html'), {
+      query: { total: String(total), delta: String(delta) },
     })
-    n.show()
-    console.log('[Mail] new-mail notification | total=', total, '| delta=', delta)
-  } catch (e) { console.log('[Mail] notify failed:', (e && e.message) || e) }
+    emailToastWindow.once('ready-to-show', () => {
+      try { if (emailToastWindow && !emailToastWindow.isDestroyed()) emailToastWindow.showInactive() } catch (e) {}
+    })
+    emailToastWindow.on('closed', () => { emailToastWindow = null })
+    emailToastTimer = setTimeout(() => { closeEmailToast() }, EMAIL_TOAST_MS)
+    console.log('[Mail] new-mail toast | total=', total, '| delta=', delta, '| durationMs=', EMAIL_TOAST_MS)
+  } catch (e) { console.log('[Mail] toast failed:', (e && e.message) || e) }
 }
 
 /**
@@ -4259,6 +4309,7 @@ function openEmailWindow(opts) {
 // 网页侧边栏「邮箱」入口 → 打开固定地址邮箱窗口
 ipcMain.on('email:open-window', () => {
   console.log('[Mail] 网页侧边栏请求打开邮箱窗口')
+  closeEmailToast()
   openEmailWindow()
 })
 
@@ -5054,6 +5105,7 @@ function quitApp() {
   if (callWindow && !callWindow.isDestroyed()) { callWindow.destroy(); callWindow = null }
   if (meetingWindow && !meetingWindow.isDestroyed()) { meetingWindow.destroy(); meetingWindow = null }
   if (toastWindow && !toastWindow.isDestroyed()) { toastWindow.destroy(); toastWindow = null }
+  try { closeEmailToast() } catch (e) {}
   if (settingsWindow && !settingsWindow.isDestroyed()) { settingsWindow.destroy(); settingsWindow = null }
   if (workbenchWindow && !workbenchWindow.isDestroyed()) { workbenchWindow.destroy(); workbenchWindow = null }
   if (boardOverlayWindow && !boardOverlayWindow.isDestroyed()) { boardOverlayWindow.destroy(); boardOverlayWindow = null }

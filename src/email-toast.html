@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>您收到一封新邮件</title>
+<style>
+@font-face {
+  font-family: 'System UI';
+  src: local('Microsoft YaHei UI'), local('Microsoft YaHei'),
+       local('PingFang SC'), local('PingFang HK'),
+       local('Noto Sans CJK SC'), local('SimHei'),
+       local(system-ui), local(sans-serif);
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; background: transparent; overflow: hidden; }
+body {
+  font-family: 'System UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  width: 340px; height: 82px;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  color: #2C2C2A;
+}
+/* 应用内提示卡片：与通知中心同一套视觉语言（白卡 + 圆角 + 轻阴影） */
+#card {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 14px;
+  background: #FFFFFF;
+  border-radius: 12px;
+  border: 1px solid #ECECEC;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.06);
+  cursor: pointer;
+  animation: toast-in 0.16s ease-out;
+}
+#card:hover { background: #FCFCFC; }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.app-icon {
+  width: 38px; height: 38px; border-radius: 9px;
+  flex-shrink: 0; object-fit: cover;
+  background: #F1EFE8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.text { flex: 1; min-width: 0; }
+.title {
+  font-size: 13px; font-weight: 600; color: #2C2C2A;
+  line-height: 18px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.body {
+  margin-top: 3px;
+  font-size: 12px; color: #5F5E5A; line-height: 17px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+</style>
+</head>
+<body>
+<div id="card" role="button" aria-label="您收到一封新邮件，点击打开邮箱">
+  <img class="app-icon" src="../assets/icon.png" alt="e日志" draggable="false">
+  <div class="text">
+    <div class="title">您收到一封新邮件</div>
+    <div class="body" id="body-text">收到 1 封新邮件</div>
+  </div>
+</div>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search || '')
+  var total = Number(q.get('total')) || 0
+  var delta = Number(q.get('delta')) || 1
+  var body = delta > 1
+    ? ('收到 ' + delta + ' 封新邮件（共 ' + total + ' 封未读）')
+    : ('收到 1 封新邮件（共 ' + total + ' 封未读）')
+  var el = document.getElementById('body-text')
+  if (el) el.textContent = body
+
+  // 点击提示 → 主进程打开/置前邮箱窗口，并关闭本 toast（由 email:open-window 处理器统一收尾）
+  document.getElementById('card').addEventListener('click', function () {
+    try {
+      if (window.electronAPI && typeof window.electronAPI.openEmailWindow === 'function') {
+        window.electronAPI.openEmailWindow()
+      }
+    } catch (e) {}
+  })
+})()
+</script>
+</body>
+</html>
