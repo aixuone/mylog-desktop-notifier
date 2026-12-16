@@ -2502,6 +2502,9 @@ function openMainPage() {
   // 把媒体权限置为 granted，消除"首次会议才被发现没声音"的窗口期。
   // 兜底：失败不阻断，仅记日志（用户仍可手动点击托盘「打开麦克风/摄像头」或诊断页按钮兜底）。
   mainPageWindow.webContents.on('did-finish-load', () => {
+    // 预览窗预热：主窗就绪后延迟建 1 个隐藏预览窗，让「点开图片/视频」瞬时
+    // （放在 mediaPreAuthed 判断之外，否则第二次 did-finish-load 就不预热了）
+    setTimeout(() => { try { warmUpPreview() } catch (e) { console.warn('[Preview] 预热失败:', e && e.message) } }, 3000)
     if (mediaPreAuthed) return
     mediaPreAuthed = true
     setTimeout(() => {
@@ -4348,6 +4351,9 @@ function openPreviewWindow(rawUrl) {
     console.warn('[Preview] 拒绝非主站预览窗:', url)
     return false
   }
+  // 优先取用预热窗（瞬时显示），取用后自动补预热
+  const warm = takeWarmOrCreate(url)
+  if (warm) return true
   try {
     const w = new BrowserWindow({
       width: 1280, height: 820,
@@ -4364,12 +4370,14 @@ function openPreviewWindow(rawUrl) {
       },
     })
     previewWindows.add(w)
+    // 标题锁定（同主窗口径），避免页面 title 覆盖
     w.on('page-title-updated', (e) => {
       e.preventDefault()
       w.setTitle('我的日志-预览')
     })
     w.once('ready-to-show', () => { try { w.show() } catch (e) {} })
     w.on('closed', () => { previewWindows.delete(w) })
+    // 预览窗内再弹新窗：同站走又一个预览窗，外链走系统浏览器
     w.webContents.setWindowOpenHandler(({ url: u, disposition }) => {
       if (isPreviewAllowedUrl(u)) {
         openPreviewWindow(u)
@@ -4388,6 +4396,64 @@ function openPreviewWindow(rawUrl) {
   }
 }
 ipcMain.handle('preview:open-window', (e, url) => openPreviewWindow(url))
+
+/* ─── 预览窗预热池：后台常驻 1 个已加载的空预览窗，点开瞬时显示 ───
+ * 用户要求「每次新窗口、禁止复用」+「打开要瞬间」二者兼得：
+ *   取用预热的那个 → 立刻在后台再预热一个新的 ⇒ 每次看到的都是独立窗口，且打开瞬时。
+ * 预热页 = preview.html（独立轻量入口，不含 TUIKit）。
+ */
+let warmPreviewWin = null
+function previewEntryUrl() {
+  const site = getMainSite()
+  if (!site) return ''
+  const base = (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
+  try {
+    const u = new URL(base)
+    let dir = u.pathname || '/'
+    if (!dir.endsWith('/')) dir += '/'
+    return u.origin + dir + 'preview.html'
+  } catch (e) { return '' }
+}
+function createWarmWindow() {
+  const entry = previewEntryUrl()
+  if (!entry) return null
+  try {
+    const w = new BrowserWindow({
+      width: 1280, height: 820, minWidth: 800, minHeight: 520,
+      show: false, frame: true, autoHideMenuBar: true,
+      backgroundColor: '#0b0d10', title: '我的日志-预览',
+      icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.ico')),
+      webPreferences: { ...makeWebPrefs(), backgroundThrottling: false },
+    })
+    w.on('page-title-updated', (e) => { e.preventDefault(); w.setTitle('我的日志-预览') })
+    w.webContents.setWindowOpenHandler(({ url: u }) => {
+      if (isPreviewAllowedUrl(u)) { openPreviewWindow(u); return { action: 'deny' } }
+      if (/^https?:/i.test(u || '')) { try { shell.openExternal(u) } catch (e) {} }
+      return { action: 'deny' }
+    })
+    w.loadURL(entry).catch(() => {})
+    return w
+  } catch (e) { return null }
+}
+/** 预热：常驻 1 个（已存在则不重复） */
+function warmUpPreview() {
+  if (warmPreviewWin && !warmPreviewWin.isDestroyed()) return
+  warmPreviewWin = createWarmWindow()
+}
+/** 取用预热窗并导航到目标页；取用后立即补一个新的 */
+function takeWarmOrCreate(url) {
+  const w = (warmPreviewWin && !warmPreviewWin.isDestroyed()) ? warmPreviewWin : null
+  warmPreviewWin = null
+  // 补预热（异步，不阻塞当前打开）
+  setImmediate(() => { try { warmUpPreview() } catch (e) {} })
+  if (!w) return null
+  try {
+    w.show()
+    w.loadURL(url).catch(() => {})
+    w.focus()
+    return w
+  } catch (e) { return null }
+}
 
 ipcMain.on('email:open-window', () => {
   console.log('[Mail] 网页侧边栏请求打开邮箱窗口')
