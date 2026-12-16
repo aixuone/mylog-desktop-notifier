@@ -1898,7 +1898,17 @@ app.on('activate', () => {
   mainPageWindow.focus()
 })
 
+// 退出诊断：记录退出码与 before-quit，排查实例"无声消失"（44.x 试验期用；不进验收代码）
+function writeExitTrace(tag) {
+  try {
+    require('fs').appendFileSync(require('path').join(app.getPath('userData'), 'exit-trace.log'),
+      new Date().toISOString() + ' ' + tag + ' code=' + process.exitCode + ' uptime=' + Math.round(process.uptime()) + 's\n')
+  } catch (e) {}
+}
+process.on('exit', (code) => { writeExitTrace('process-exit(' + code + ')') })
+
 app.on('before-quit', () => {
+  writeExitTrace('before-quit')
   isQuitting = true
   // 注销截图全局快捷键 + 关闭复用中的截图窗口，避免残留（todo rEupCp）
   try { screenshot.dispose() } catch (e) {}
@@ -2256,6 +2266,8 @@ function openMainPage() {
       // 而它只在数值**变化**时推送。若邮箱轮询先于网页加载完成（后台常驻场景必然如此），
       // 网页就会永远拿不到初值 → 角标不显示。故每次页面加载完成都补推一次当前值。
       try { pushEmailUnreadToWeb() } catch (e) { /* noop */ }
+      // 补推邮箱连接状态初值：侧栏邮箱图标三态（连接/断开/未读）的数据源
+      try { pushEmailConnectionToWeb() } catch (e) { /* noop */ }
     })
   } catch (e) {
     console.warn('[Focus] 主窗口焦点上报注册失败:', e && e.message)
@@ -3907,6 +3919,21 @@ function pushEmailAuthExpiredToWeb(expired) {
   try { mainPageWindow.webContents.send('email-auth-expired-changed', !!expired) } catch (e) {}
 }
 
+// 邮箱连接状态（供侧栏图标三态：连接=蓝 / 断开=灰 / 有未读=红点数字）。
+//   · 已失效 → 断开
+//   · 本会话确认登录过（进过业务页）→ 连接
+//   · 否则（启动早期）凭已存会话判定：有会话→连接，无→断开
+function isEmailConnected() {
+  if (emailLoginExpiredNotified) return false
+  if (emailWasLoggedIn) return true
+  return hasSavedEmailSession()
+}
+
+function pushEmailConnectionToWeb() {
+  if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+  try { mainPageWindow.webContents.send('email-connection-changed', isEmailConnected()) } catch (e) {}
+}
+
 function notifyEmailLoginExpired() {
   if (emailLoginExpiredNotified) return
   emailLoginExpiredNotified = true
@@ -3959,6 +3986,7 @@ function checkEmailLoginState(url) {
     }
     console.log('[Mail] 检测到登录/注销页 → 登录态失效:', url.slice(0, 80))
     notifyEmailLoginExpired()
+    pushEmailConnectionToWeb()
   } else if (isEmailSite(url) && !isEmailAuthUrl(url)) {
     // 进入邮箱业务页 = 仍登录（或刚重登成功）→ 记录已登录、撤销失效提示
     emailWasLoggedIn = true
@@ -3967,6 +3995,7 @@ function checkEmailLoginState(url) {
       pushEmailAuthExpiredToWeb(false)
       console.log('[Mail] 登录态已恢复，撤销失效提示')
     }
+    pushEmailConnectionToWeb()
     // 成功进入业务页 → 顺手落盘会话，延长下次免登
     try { saveEmailSession() } catch (e) {}
   }

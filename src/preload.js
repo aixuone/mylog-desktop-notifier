@@ -318,6 +318,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * 语义：true = 登录已过期，需重登；false = 正常。
    */
   onEmailAuthExpired: (callback) => ipcRenderer.on('email-auth-expired-changed', (_, expired) => callback(!!expired)),
+  /**
+   * 订阅「邮箱连接状态」（侧栏「邮箱」图标三态数据源）。
+   * 语义：true = 已连接（登录着）；false = 断开（未登录/登录失效）。
+   */
+  onEmailConnection: (callback) => ipcRenderer.on('email-connection-changed', (_, connected) => callback(!!connected)),
 
   // ─── Clipboard (复制图片到系统剪贴板) ──────────
   /** 将图片字节写入系统剪贴板（主进程原生 clipboard.writeImage），供粘贴到钉钉 / 其他会话 */
