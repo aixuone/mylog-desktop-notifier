@@ -1949,6 +1949,53 @@ app.on('before-quit', () => {
 // ─── System tray ──────────────────────────────────────────
 let mainPageWindow = null
 const MAIN_PAGE_DEFAULT = 'https://data.tygps.com/mylog-pc/'
+
+// ─── 主窗口 URL 边界（全局唯一判定，openMainPage / 错误页重试 / IPC / 事件兜底共用）──
+// 需求（2026-12-16）：主窗口只允许显示「设置里主页地址所在目录」内的网址。
+//   放行 = http(s) 同 host+port+path 目录前缀 内（如 https://data.tygps.com/mylog-pc/ 下的页面）
+//        + 应用自带本地页（file://<app>/src/**，splash / 错误页 / 诊断等，仅主进程内部使用）。
+//   其余一律视为越界：http(s) 外链交系统浏览器；其它协议（data:/blob:/devtools 等）不进入主框架。
+//   本地开发地址（localhost）同样必须写进设置才会放行——不再有「任意 localhost 端口皆站内」的白名单。
+// 每次实时读 settingsStore（用户在「设置」里改主页地址后立即生效，不吃启动快照）。
+const MAIN_INTERNAL_DIR = path.join(__dirname, 'src')
+function getMainSite() {
+  const raw = (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
+  try {
+    const u = new URL(raw)
+    if (!/^https?:$/i.test(u.protocol)) return null
+    // 目录前缀：主页地址无尾斜杠时补齐为目录（如 /mylog-pc → /mylog-pc/），根路径则为 /
+    let dir = u.pathname || '/'
+    if (!dir.endsWith('/')) dir += '/'
+    return { host: u.hostname.toLowerCase().replace(/\.$/, ''), port: u.port || '', dir }
+  } catch (e) { return null }
+}
+function isMainSiteUrl(target) {
+  if (!target) return false
+  let u
+  try { u = new URL(target) } catch (e) { return false }
+  if (!/^https?:$/i.test(u.protocol)) return false
+  const site = getMainSite()
+  if (!site) return false
+  if (u.hostname.toLowerCase().replace(/\.$/, '') !== site.host) return false
+  if ((u.port || '') !== site.port) return false
+  const p = u.pathname || '/'
+  // 严格目录前缀：只允许 dir 本身（不带尾斜杠，如 /mylog-pc）与 dir 下任意路径（/mylog-pc/...）；
+  // 同站其它目录（如 /login、/sso）与形似路径（/mylog-pc-other）一律不显示在主窗口
+  if (p !== site.dir.replace(/\/$/, '') && !p.startsWith(site.dir)) return false
+  return true
+}
+function isInternalMainFile(target) {
+  const t = target || ''
+  if (t === 'about:blank') return true
+  if (!/^file:\/\//i.test(t)) return false
+  try {
+    const p = decodeURIComponent(t.replace(/^file:\/\//i, '').replace(/^\/+/, ''))
+    return path.normalize(p).toLowerCase().startsWith(path.normalize(MAIN_INTERNAL_DIR).toLowerCase())
+  } catch (e) { return false }
+}
+function isAllowedMainFrameUrl(target) {
+  return isInternalMainFile(target) || isMainSiteUrl(target)
+}
 // 主窗口「远程主页加载超时」计时器。★ 必须是模块级：错误页的 mainpage-retry 处理器在顶层，
 //   之前它引用了 openMainPage() 里的同名局部变量 → ReferenceError → 点「重试」直接弹
 //   "A JavaScript error occurred in the main process"。
@@ -2059,12 +2106,7 @@ function armMainLoadTimeout(expectUrl) {
     const special = /^(about|data|blob|devtools|chrome-extension):/i.test(cur)
     // 当前页已离开主页站点（被换站/被带到站外且加载不出来）→ 直接拉回主页，
     // 不要给一张"重试站外地址"的错误页：用户要的是回到 e日志，而不是继续等那个站点。
-    const sameHost = (() => {
-      try {
-        const a = new URL(cur), b = new URL(home)
-        return a.hostname.toLowerCase() === b.hostname.toLowerCase() && (a.port || '') === (b.port || '')
-      } catch (e) { return false }
-    })()
+    const sameHost = isMainSiteUrl(cur)
     if (cur && !special && cur.indexOf('file://') !== 0 && !sameHost) {
       console.warn('[MainPage] 当前页已离开主页站点且加载超时，直接回到主页:', cur)
       mainPageWindow.loadURL(home)
@@ -2304,59 +2346,14 @@ function openMainPage() {
   // 不涉及新开窗口：window.open / _blank 弹出来的窗口不受站点限制（见下方 setWindowOpenHandler）。
   // 只约束主框架：不注册 will-frame-navigate，页面内嵌的第三方 iframe 照常工作。
   // 站点信息每次实时读 settingsStore——用户在「设置」里改主页地址后立即生效，不吃启动快照。
-  // 放行严格程度：false＝同站点任意路径都算"主页范围内"（默认）；
-  //   true＝还要求目标 path 落在主页地址所在目录内（如只许 /mylog-pc/ 下的页面）。
-  //   默认不收紧的原因：线上存在 /login、/sso 这类主页目录之外的同站跳转，收紧会把登录流程一起拦死。
-  const STRICT_DIR_SCOPE = false
+  // 放行范围（2026-12-16 收紧）：只允许「设置里主页地址所在目录前缀」内的 http(s) 页面
+  //   + 应用自带本地页（isInternalMainFile）；不再有同站任意路径 / 任意 localhost 端口的白名单。
+  //   判定统一走模块级 getMainSite/isMainSiteUrl/isInternalMainFile（mainpage-retry、did-navigate、
+  //   did-fail-load 也复用同一口径）。
   // 当前配置里的主页地址（错误页「重试」要回到这里）。每次实时读，改设置后立即生效。
   const homeUrl = () => (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
-  const mainSite = () => {
-    const raw = (settingsStore.get() && settingsStore.get().mainPageUrl) || MAIN_PAGE_DEFAULT
-    try {
-      const u = new URL(raw)
-      if (!/^https?:$/i.test(u.protocol)) return null
-      // 目录前缀：去掉最后一段文件名（主页通常以 / 结尾，此时 dir 就是 pathname 本身）
-      let dir = u.pathname || '/'
-      if (!dir.endsWith('/')) dir = dir.slice(0, dir.lastIndexOf('/') + 1) || '/'
-      return { host: u.hostname.toLowerCase().replace(/\.$/, ''), port: u.port || '', dir }
-    } catch (e) { return null }
-  }
-  // 本地开发地址：localhost / 127.0.0.1 / [::1]（任意端口）始终视为「站内」。
-  // 理由：主窗口通常配的是生产地址（如 data.tygps.com），但开发/联调时必须能切到本地
-  // dev server（vite 5173，且端口可能漂移），否则每次都要改设置、还会被跨站守卫拦成错误页。
-  // 安全边界：目标仍是本机回环地址，不属于「外部站点」，不会把主窗口带到任意公网页面。
-  const isLocalDevUrl = (target) => {
-    try {
-      const u = new URL(target)
-      if (!/^https?:$/i.test(u.protocol)) return false
-      const h = u.hostname.toLowerCase().replace(/\.$/, '')
-      return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
-    } catch (e) { return false }
-  }
-  const inMainSite = (target) => {
-    if (!target) return false
-    let u
-    try { u = new URL(target) } catch (e) { return false }
-    if (!/^https?:$/i.test(u.protocol)) return false
-    if (isLocalDevUrl(target)) return true      // 本地开发地址一律放行
-    const site = mainSite()
-    if (!site) return false
-    if (u.hostname.toLowerCase().replace(/\.$/, '') !== site.host) return false
-    if ((u.port || '') !== site.port) return false
-    if (STRICT_DIR_SCOPE && !u.pathname.startsWith(site.dir)) return false
-    return true
-  }
-  // 本地页只认本应用自带的 splash / 错误页（都在 src/ 下），其余 file:// 一并拦掉，
-  // 免得网页侧借 file:// 把主窗口导航去读本地磁盘；data:/about: 等特殊协议不参与站点校验。
-  const isLocalOrSpecialUrl = (target) => {
-    const t = target || ''
-    if (/^(about|data|blob|devtools|chrome-extension):/i.test(t)) return true
-    if (!/^file:\/\//i.test(t)) return false
-    try {
-      const p = decodeURIComponent(t.replace(/^file:\/\//i, '')).replace(/^\/+/, '')
-      return path.normalize(p).toLowerCase().startsWith(path.normalize(path.join(__dirname, 'src')).toLowerCase())
-    } catch (e) { return false }
-  }
+  const inMainSite = isMainSiteUrl
+  const isLocalOrSpecialUrl = isInternalMainFile
   const guardMainFrameNav = (kind) => (event, legacyUrl) => {
     if (!mainPageWindow || mainPageWindow.isDestroyed()) return
     // Electron 32：详情挂在 event 上（event.url / event.isMainFrame），旧签名参数仍传但已废弃
@@ -2370,7 +2367,7 @@ function openMainPage() {
       return
     }
     event.preventDefault()
-    console.warn('[MainPage] 已阻止跨站' + kind + ':', target, '| 允许站点:', (mainSite() || {}).host || '(未配置)')
+    console.warn('[MainPage] 已阻止跨站' + kind + ':', target, '| 允许范围:', JSON.stringify(getMainSite() || '(未配置)'))
     // 用户手上有活页（已正常打开主页）时，跨站跳转一律"外面开、主页不动"：
     //   站外地址不是没法访问，只是不该把 e日志 主窗口换掉——主窗口一丢，IM/会议/画板全部脱节，
     //   而且网页侧可能已经把内存状态（正在编辑的内容、未发送草稿）一并带走。
@@ -2393,6 +2390,16 @@ function openMainPage() {
     mainPageWindow.webContents.on('will-navigate', guardMainFrameNav('跳转'))
     mainPageWindow.webContents.on('will-redirect', guardMainFrameNav('重定向'))
   } catch (e) { console.warn('[MainPage] 导航边界注册失败:', e && e.message) }
+  // 兜底：任何绕过上述事件（例如主进程内部 loadURL 传错地址）而在主框架提交的越界地址，立即拉回主页。
+  // did-navigate 只在主框架触发（子帧走 did-frame-navigate），不会误伤 patrol 等内嵌 iframe。
+  try {
+    mainPageWindow.webContents.on('did-navigate', (e, navUrl) => {
+      if (!navUrl || isAllowedMainFrameUrl(navUrl)) return
+      console.warn('[MainPage] 主框架越界地址已拦截，拉回主页:', navUrl, '| 允许范围:', JSON.stringify(getMainSite() || '(未配置)'))
+      try { mainPageWindow.webContents.stop() } catch (e2) {}
+      mainPageWindow.loadURL(homeUrl())
+    })
+  } catch (e) { console.warn('[MainPage] did-navigate 兜底注册失败:', e && e.message) }
 
   // ─── 下载 / 新窗口拦截：<a> 下载直接下载不弹新窗；外链用系统浏览器打开 ───
   // 注意边界：这里只管"用什么方式打开"，**不做站点白名单**——新开的窗口不受主页站点限制，
@@ -2444,6 +2451,11 @@ function openMainPage() {
         openExternalOrDownload(url)
         return { action: 'deny' }
       }
+      // 其余 disposition：仅「设置路径内」的页面允许开窗；越界地址一律不进新的 Electron 窗口
+      if (!isMainSiteUrl(url)) {
+        if (/^https?:/i.test(url || '')) openExternalOrDownload(url)
+        return { action: 'deny' }
+      }
       return { action: 'allow' } // 同窗口导航
     })
     // 实际落盘 + 任务跟踪：默认存到用户下载目录，进度/状态实时推给下载中心
@@ -2489,8 +2501,13 @@ function openMainPage() {
   mainPageWindow.webContents.on('did-stop-loading', () => {
     mainPageWindow.setProgressBar(-1)
   })
-  mainPageWindow.webContents.on('did-fail-load', (e, errorCode, errorDescription, validatedURL) => {
-    console.warn('[MainPage] load failed:', errorCode, errorDescription, validatedURL)
+  mainPageWindow.webContents.on('did-fail-load', (e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // 只处理主框架失败。子 iframe（如常驻的派工系统 patrol.tygps.com）加载失败也会发本事件；
+    // 之前不判 isMainFrame → 把整个主窗口替换成「无法打开主页」错误页（2026-12-16 线上事故）。
+    if (isMainFrame === false) return
+    // -3 = ERR_ABORTED：被新导航/守卫拦截打断，不是错误
+    if (errorCode === -3) return
+    console.warn('[MainPage] load failed:', errorCode, errorDescription, validatedURL, 'isMainFrame=' + isMainFrame)
     mainPageWindow.setProgressBar(-1)
     // https 升级回退：https 加载失败（如站点不支持 https）时回退原 http（仅一次），避免 http 站点直接白屏
     if (fallbackUrl && validatedURL && validatedURL.indexOf('https://') === 0 && fallbackUrl.indexOf('http://') === 0) {
@@ -2499,8 +2516,10 @@ function openMainPage() {
       if (mainPageWindow.getURL() !== fu) mainPageWindow.loadURL(fu)
       return
     }
+    // 越界 http(s) 地址失败：错误页给 reason=blocked（不当作普通超时重试站外地址）
+    const outScope = !!(validatedURL && /^https?:\/\//i.test(validatedURL) && !isMainSiteUrl(validatedURL))
     const errPage = 'file://' + path.join(__dirname, 'src', 'mainpage-error.html') +
-      '?url=' + encodeURIComponent(validatedURL || url) + '&home=' + encodeURIComponent(homeUrl())
+      '?url=' + encodeURIComponent(validatedURL || url) + '&home=' + encodeURIComponent(homeUrl()) + (outScope ? '&reason=blocked' : '')
     // 防递归：错误页自身加载失败时不再二次 load（避免无限循环空白）
     if (mainPageWindow.getURL() !== errPage) mainPageWindow.loadURL(errPage)
   })
@@ -3332,8 +3351,19 @@ ipcMain.on('set-auto-start', (event, value) => {
 
 // 设置-关于「应用」按钮：立即把主页面窗口刷新为新地址（即时生效）
 ipcMain.handle('navigate-mainpage', (event, url) => {
-  const u = (url || '').trim()
+  // 仅「设置」窗口可改主页地址并立即应用：主页面/通知中心等任何网页内容都不得借该通道
+  // 把主窗口导航到任意站点（主窗口只允许显示设置路径内网址；新地址只能由用户在设置里显式配置）。
+  const fromSettings = !!(settingsWindow && !settingsWindow.isDestroyed() && event.sender === settingsWindow.webContents)
+  if (!fromSettings) {
+    console.warn('[MainPage] 已拒绝非设置窗口的 navigate-mainpage 调用')
+    return { ok: false, error: 'forbidden' }
+  }
+  const u = (typeof url === 'string' ? url : '').trim()
   if (!/^https?:\/\//i.test(u)) return { ok: false, error: 'invalid-url' }
+  try {
+    const parsed = new URL(u)
+    if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname) return { ok: false, error: 'invalid-url' }
+  } catch (e) { return { ok: false, error: 'invalid-url' } }
   settingsStore.set({ mainPageUrl: u })
   if (mainPageWindow && !mainPageWindow.isDestroyed()) {
     mainPageWindow.loadURL(u)
@@ -3358,13 +3388,8 @@ ipcMain.on('mainpage-retry', (event, requested) => {
   let target = home
   // 只接受字符串：渲染进程可以传任意类型（对象/数字/undefined），直接 .trim() 会抛异常
   const want = typeof requested === 'string' ? requested.trim() : ''
-  if (want) {
-    try {
-      const a = new URL(want), b = new URL(home)
-      const sameHost = a.hostname.toLowerCase() === b.hostname.toLowerCase() && (a.port || '') === (b.port || '')
-      if (/^https?:$/i.test(a.protocol) && sameHost) target = want
-    } catch (e) {}
-  }
+  // 只接受「当前设置路径内」的地址（同 host+port+目录前缀），其余一律回落到配置的主页地址
+  if (want && isMainSiteUrl(want)) target = want
   console.log('[MainPage] 错误页请求重试 →', target)
   // ★ 这里只能碰模块级的 mainLoadTimer / armMainLoadTimeout()。
   //   曾经写成引用 mainLoadTimer，而它当时是 openMainPage() 的局部变量 → 本处理器在
