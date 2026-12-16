@@ -307,6 +307,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   /** 网页侧边栏「邮箱」入口：请求主进程打开阿里云邮箱网页窗口（与托盘「邮箱」同源） */
   openEmailWindow: () => ipcRenderer.send('email:open-window'),
   /**
+   * 打开「预览独立窗口」（图片/视频预览）——e日志 应用内窗口，不进系统浏览器。
+   * 每次调用新建一个窗口（禁止复用）。url 必须是主站/本地页，主进程会校验。
+   */
+  openPreviewWindow: (url) => ipcRenderer.invoke('preview:open-window', url),
+  /**
    * 订阅「邮件未读数」（侧栏「邮箱」菜单红点+数字的数据源，主进程解析阿里邮箱页面标题得出）。
    * 语义：0 = 无未读 / 未取得可信读数（保守模式，拿不到数字时不猜）；
    *       n>0 = n 封未读。

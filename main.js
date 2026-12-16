@@ -2458,6 +2458,12 @@ function openMainPage() {
         return { action: 'deny' }
       }
       if (disposition === 'new-window' || disposition === 'foreground-tab' || disposition === 'background-tab') {
+        // 2026-12-16：主站页面开新窗（/image-preview /video-preview 等）→ e日志 应用内窗口，
+        //   不再进系统浏览器。外链仍走 Chrome 式判定（下载 or 系统浏览器）。
+        if (isPreviewAllowedUrl(url)) {
+          openPreviewWindow(url)
+          return { action: 'deny' }
+        }
         // Chrome 式判定：隐藏窗试载——下载响应自动进下载中心，网页才开系统浏览器（不猜扩展名了）
         openExternalOrDownload(url)
         return { action: 'deny' }
@@ -4320,6 +4326,71 @@ function openEmailWindow(opts) {
 }
 
 // 网页侧边栏「邮箱」入口 → 打开固定地址邮箱窗口
+// ─── 预览独立窗口（图片/视频）：e日志 应用内窗口，禁止复用、不进系统浏览器 ───
+// 网页侧 previewBus.openImages/openVideo → electronAPI.openPreviewWindow(url) → 此处建窗。
+// 纯浏览器环境没有 electronAPI，previewBus 回退 window.open（那是浏览器标签，可接受）。
+const previewWindows = new Set()
+/** 预览窗放行：同 host+port 即可（主窗的 path 前缀限制不适用于预览专用窗） */
+function isPreviewAllowedUrl(target) {
+  if (!target) return false
+  if (isInternalMainFile(target)) return true
+  let u, site
+  try {
+    u = new URL(target)
+    site = getMainSite()
+  } catch (e) { return false }
+  if (!site || !/^https?:$/i.test(u.protocol)) return false
+  return u.hostname.toLowerCase().replace(/\.$/, '') === site.host && (u.port || '') === site.port
+}
+function openPreviewWindow(rawUrl) {
+  const url = String(rawUrl || '')
+  if (!isPreviewAllowedUrl(url)) {
+    console.warn('[Preview] 拒绝非主站预览窗:', url)
+    return false
+  }
+  try {
+    const w = new BrowserWindow({
+      width: 1280, height: 820,
+      minWidth: 800, minHeight: 520,
+      show: false,
+      frame: true,
+      autoHideMenuBar: true,
+      backgroundColor: '#0b0d10',
+      title: '我的日志-预览',
+      icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.ico')),
+      webPreferences: {
+        ...makeWebPrefs(),
+        backgroundThrottling: false,
+      },
+    })
+    previewWindows.add(w)
+    // 标题锁定（同主窗口径），避免页面 title 覆盖
+    w.on('page-title-updated', (e) => {
+      e.preventDefault()
+      w.setTitle('我的日志-预览')
+    })
+    w.once('ready-to-show', () => { try { w.show() } catch (e) {} })
+    w.on('closed', () => { previewWindows.delete(w) })
+    // 预览窗内再弹新窗：同站走又一个预览窗，外链走系统浏览器
+    w.webContents.setWindowOpenHandler(({ url: u, disposition }) => {
+      if (isPreviewAllowedUrl(u)) {
+        openPreviewWindow(u)
+        return { action: 'deny' }
+      }
+      if (/^https?:/i.test(u || '')) {
+        try { shell.openExternal(u) } catch (e) {}
+      }
+      return { action: 'deny' }
+    })
+    w.loadURL(url).catch((e) => { console.warn('[Preview] loadURL 失败:', e && e.message) })
+    return true
+  } catch (e) {
+    console.warn('[Preview] 开窗失败:', e && e.message)
+    return false
+  }
+}
+ipcMain.handle('preview:open-window', (e, url) => openPreviewWindow(url))
+
 ipcMain.on('email:open-window', () => {
   console.log('[Mail] 网页侧边栏请求打开邮箱窗口')
   closeEmailToast()
