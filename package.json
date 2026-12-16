@@ -15,7 +15,8 @@
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win --publish never && rm -rf dist-installer-new/win-unpacked",
     "dist:mac": "electron-builder --mac",
-    "dist:all": "electron-builder --win --mac"
+    "dist:all": "electron-builder --win --mac",
+    "postinstall": "node scripts/patch-snapora.cjs"
   },
   "build": {
     "electronDownload": {
