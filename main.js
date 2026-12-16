@@ -23,6 +23,9 @@ const { evaluateUnreadProbe } = require('./lib/emailUnreadProbe')
 const screenshot = require('./lib/screenshot')
 // 「下载完成后再打开」的等待逻辑（超时兜底 + 竞态轮询），纯逻辑便于单测（见 scripts/verify-open-when-complete.js）
 const { createOpenWhenComplete } = require('./lib/openWhenComplete')
+// Electron 44 剪贴板兼容：补 clipboard.write({image})/writeImage 旧签名 + 异步读图（详见该文件注释）
+const { installClipboardCompat, writeClipboardImage, readClipboardImage } = require('./lib/clipboardCompat')
+installClipboardCompat()
 
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
@@ -1844,6 +1847,15 @@ app.whenReady().then(() => {
       if (scRes && scRes.ok) console.log('[Screenshot] Ready | hotkey=' + scRes.accel)
       else console.warn('[Screenshot] 未启用（' + (scRes && scRes.reason) + '）')
     } catch (e) { console.warn('[Screenshot] 初始化异常:', e && e.message) }
+    // [TEST-44] 本机自动化复现用触发端点：仅 SNAPORA_TEST_TRIGGER=1 时启用（不进生产）
+    if (process.env.SNAPORA_TEST_TRIGGER === '1') {
+      try {
+        require('http').createServer((req, res) => {
+          if (req.url === '/capture') { try { screenshot.triggerCapture() } catch (e) {} res.end('ok') }
+          else res.end('no')
+        }).listen(19800, '127.0.0.1', () => console.log('[Test44] trigger http://127.0.0.1:19800/capture'))
+      } catch (e) { console.warn('[Test44] trigger 启动失败', e && e.message) }
+    }
     // ─────────────────────────────────────────────
 
     // 首开提速①：提前预热到主页的 DNS/TCP/TLS（省去渲染进程发起首个请求时的建连 RTT）
@@ -4914,10 +4926,10 @@ ipcMain.handle('workbench-pick-images', async () => {
   }
 })
 
-ipcMain.handle('workbench-paste-screenshot', () => {
+ipcMain.handle('workbench-paste-screenshot', async () => {
   try {
-    const img = clipboard.readImage()
-    if (img.isEmpty()) return null
+    const img = await readClipboardImage()
+    if (!img || img.isEmpty()) return null
     const png = img.toPNG()
     return workbenchStore.saveImage(png, 'png')
   } catch (e) {
@@ -4927,14 +4939,15 @@ ipcMain.handle('workbench-paste-screenshot', () => {
 })
 
 // 复制图片到系统剪贴板：渲染进程经 IPC 把图片字节交给主进程，
-// 由原生 clipboard.writeImage 写入【系统剪贴板】，从而可被钉钉 / 其他会话 / 其他应用读取。
+// 由主进程原生写入【系统剪贴板】，从而可被钉钉 / 其他会话 / 其他应用读取。
 // （Electron 渲染进程的 navigator.clipboard.write 写图片不可靠，会抛 NotAllowedError）
-ipcMain.handle('clipboard:copy-image', (_e, buffer) => {
+// 兼容 Electron 32（clipboard.writeImage）与 44（clipboard.write(ClipboardItem[])），见 lib/clipboardCompat.js
+ipcMain.handle('clipboard:copy-image', async (_e, buffer) => {
   try {
     const image = nativeImage.createFromBuffer(Buffer.from(buffer))
     if (image.isEmpty()) return { ok: false, error: 'empty image' }
-    clipboard.writeImage(image)
-    return { ok: true }
+    const ok = await writeClipboardImage(image)
+    return ok ? { ok: true } : { ok: false, error: 'clipboard api unavailable' }
   } catch (e) {
     console.error('[Clipboard] copy-image failed:', e && e.message)
     return { ok: false, error: String((e && e.message) || e) }
