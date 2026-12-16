@@ -2,11 +2,13 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // @open-snapora/electron@1.0.7 行为补丁（Electron 44 验收环境）
 //
-// 2026-12-16 v2（张旭男调整，取代 12-16 早先「非选择工具全部禁止移动」的 v1）：
+// 2026-12-16 v3（张旭男调整，取代 v2）：
+//   矩形、椭圆工具改为与画笔一致——不能移动任何已有内容（避免选框时误拖旧标注）。
+//   其余同 v2：
 //   1) 选择模式保持：可移动任意已有标注、可拖选中元素 4 个 resize 控制点。
-//   2) 使用哪个工具就能移动哪类已有标注（矩形工具移动矩形、椭圆移动椭圆、箭头移动箭头、
-//      文字移动文字、马赛克移动马赛克）；其它类型不能移动（在该工具下按下会正常新建标注）。
-//   3) 画笔工具、水印工具不能移动任何东西。
+//   2) 使用哪个工具就能移动哪类已有标注（箭头移动箭头、文字移动文字、马赛克移动马赛克）；
+//      其它类型不能移动（在该工具下按下会正常新建标注）。
+//   3) 画笔、矩形、椭圆、水印工具不能移动任何东西。
 //   4) 工具栏顺序：画笔挪到矩形左边（选择 | 画笔 矩形 椭圆 箭头 文字 马赛克 水印）。
 //
 // 背景（库 @open-snapora/electron@1.0.7 发布物无对应配置项 SCREENSHOT_OPTION_KEYS）：
@@ -14,25 +16,25 @@
 //     `handleCanvasPointerDown`：任意工具可拖选中元素的 resize 手柄；文字工具点击已有文字直接移动；
 //   · `updateDirectMoveHover`：hover 光标提示。
 // 实现方式：postinstall 改写 dist/overlay/assets/main-*.js 压缩产物 + dist/overlay/index.html 按钮顺序。
-// 幂等：已打新标记则跳过；旧 v1 标记（select-only-move）或目标片段缺失 → 报错退出（重装 @open-snapora/electron 即可）。
+// 幂等：已打新标记则跳过；旧 v1/v2 标记或目标片段缺失 → 报错退出（重装 @open-snapora/electron 即可）。
 // ─────────────────────────────────────────────────────────────────────────────
 
 const fs = require('fs')
 const path = require('path')
 
 const PKG = '@open-snapora/electron'
-const MARK_JS = '/*elog-patch:tool-move-and-toolbar-v2*/'
+const MARK_JS = '/*elog-patch:tool-move-and-toolbar-v3*/'
 const MARK_HTML = '<!--elog-patch:brush-before-rectangle-->'
-const MARK_JS_OLD = '/*elog-patch:select-only-move*/'
+const MARK_JS_OLD = ['/*elog-patch:select-only-move*/', '/*elog-patch:tool-move-and-toolbar-v2*/']
 
 // 工具栏显示顺序：画笔在矩形左边
 const TOOLBAR_ORDER = ['brush', 'rectangle', 'ellipse', 'arrow', 'text', 'mosaic', 'watermark']
 
 const RULES = [
   {
-    name: 'Pe：仅允许同类型元素移动（矩形/椭圆/箭头/文字/马赛克；画笔/水印不可移动）',
+    name: 'Pe：仅允许同类型元素移动（箭头/文字/马赛克；画笔/矩形/椭圆/水印不可移动）',
     old: 'function Pe(t,e){const n=l.getState(),o=Tt(It(n),e,M()*8,"outline");return o?(y.dataset.canMove="true",C={kind:"move-element",pointerId:t,origin:e,before:o,started:!1,temporary:!0},!0):!1}',
-    neu: 'function Pe(t,e){const s=l.getState(),n=s.activeTool;if(n!=="rectangle"&&n!=="ellipse"&&n!=="arrow"&&n!=="text"&&n!=="mosaic")return!1;const o=Tt(It(s).filter(d=>d.type===n),e,M()*8);return o?(y.dataset.canMove="true",C={kind:"move-element",pointerId:t,origin:e,before:o,started:!1,temporary:!0},!0):!1}',
+    neu: 'function Pe(t,e){const s=l.getState(),n=s.activeTool;if(n!=="arrow"&&n!=="text"&&n!=="mosaic")return!1;const o=Tt(It(s).filter(d=>d.type===n),e,M()*8);return o?(y.dataset.canMove="true",C={kind:"move-element",pointerId:t,origin:e,before:o,started:!1,temporary:!0},!0):!1}',
   },
   {
     name: 'resize 控制点拖动仍仅「选择」工具可用',
@@ -55,9 +57,9 @@ const RULES = [
     neu: 'e.temporary&&e.started&&l.select(null)',
   },
   {
-    name: 'hover：move 光标 = 选择工具(边线) 或 同类可移动工具(同类元素)',
+    name: 'hover：move 光标 = 选择工具(边线) 或 同类可移动工具(箭头/文字/马赛克)',
     old: 'n.activeTool!=="watermark"&&Tt(a,i,r,"outline")!==void 0?(y.dataset.canMove="true",y.style.cursor="move")',
-    neu: '(n.activeTool==="select"?Tt(a,i,r,"outline")!==void 0:(n.activeTool==="rectangle"||n.activeTool==="ellipse"||n.activeTool==="arrow"||n.activeTool==="text"||n.activeTool==="mosaic")&&Tt(a.filter(d=>d.type===n.activeTool),i,r)!==void 0)?(y.dataset.canMove="true",y.style.cursor="move")',
+    neu: '(n.activeTool==="select"?Tt(a,i,r,"outline")!==void 0:(n.activeTool==="arrow"||n.activeTool==="text"||n.activeTool==="mosaic")&&Tt(a.filter(d=>d.type===n.activeTool),i,r)!==void 0)?(y.dataset.canMove="true",y.style.cursor="move")',
   },
 ]
 
@@ -77,8 +79,9 @@ function patchJs() {
   if (!file) { console.warn('[patch-snapora] 未找到 overlay bundle（依赖未安装？），跳过'); return }
   let out = fs.readFileSync(file, 'utf8')
   if (out.includes(MARK_JS)) { console.log('[patch-snapora] JS 已打过补丁，跳过:', path.basename(file)); return }
-  if (out.includes(MARK_JS_OLD)) {
-    console.error('[patch-snapora] 检测到旧版 v1 补丁（select-only-move）：请重装 @open-snapora/electron 后重试（rm -rf node_modules/@open-snapora/electron && npm install）')
+  const oldHit = MARK_JS_OLD.find((m) => out.includes(m))
+  if (oldHit) {
+    console.error('[patch-snapora] 检测到旧版补丁（' + oldHit + '）：请重装 @open-snapora/electron 后重试（rm -rf node_modules/@open-snapora/electron && npm install）')
     process.exit(1)
   }
   const missing = []
