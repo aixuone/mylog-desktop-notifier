@@ -4478,8 +4478,11 @@ function takeWarmOrCreate(url) {
   setImmediate(() => { try { warmUpPreview() } catch (e) {} })
   if (!w) return null
   try {
-    w.show()
+    // ⚠️ 顺序：先 loadURL 再 show。
+    //   反过来（旧实现）会先把**空 preview.html** 显示出来，再导航 → 肉眼可见「先闪空窗」。
+    //   loadURL 在同文档只改 hash 时不会重排，代价可忽略，但必须先于 show。
     w.loadURL(url).catch(() => {})
+    w.show()
     w.focus()
     return w
   } catch (e) { return null }
