@@ -311,6 +311,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
    * 每次调用新建一个窗口（禁止复用）。url 必须是主站/本地页，主进程会校验。
    */
   openPreviewWindow: (url) => ipcRenderer.invoke('preview:open-window', url),
+  /** 关闭当前预览窗（预览页请求；比 router.back() 可靠，不会退回无 token 的预览页） */
+  closePreviewWindow: () => ipcRenderer.send('preview:close-window'),
   /**
    * 订阅「邮件未读数」（侧栏「邮箱」菜单红点+数字的数据源，主进程解析阿里邮箱页面标题得出）。
    * 语义：0 = 无未读 / 未取得可信读数（保守模式，拿不到数字时不猜）；

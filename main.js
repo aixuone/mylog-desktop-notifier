@@ -4410,6 +4410,20 @@ function openPreviewWindow(rawUrl) {
   }
 }
 ipcMain.handle('preview:open-window', (e, url) => openPreviewWindow(url))
+// 预览页请求关闭自身窗口：按「发起 IPC 的那个 webContents」定位窗口，无需知道目标 URL。
+// ⚠️ 预览页原先用 router.back() 关闭：hash 路由回退会退回**无 token 的 preview.html**，
+//   而该页会因取不到 payload 显示空/模拟数据。改为直接销毁窗口，语义干净。
+ipcMain.on('preview:close-window', (e) => {
+  try {
+    const w = BrowserWindow.fromWebContents(e.sender)
+    if (w && !w.isDestroyed()) {
+      previewWindows.delete(w)
+      if (w === warmPreviewWin) warmPreviewWin = null
+      w.destroy()
+      console.log('[Preview] 预览窗已关闭（页面请求）')
+    }
+  } catch (err) { console.warn('[Preview] close-window 失败:', err && err.message) }
+})
 
 /* ─── 预览窗预热池：后台常驻 1 个已加载的空预览窗，点开瞬时显示 ───
  * 用户要求「每次新窗口、禁止复用」+「打开要瞬间」二者兼得：
