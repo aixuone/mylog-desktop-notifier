@@ -27,6 +27,12 @@ const { createOpenWhenComplete } = require('./lib/openWhenComplete')
 const { installClipboardCompat, writeClipboardImage, readClipboardImage } = require('./lib/clipboardCompat')
 installClipboardCompat()
 
+// ─── 窗口标题常量（2026-12-21 W59）──────────────────
+// 为什么抽常量：标题此前散落 6 处硬编码（主窗 2 处 + 预览窗 4 处），
+// 改一次要全文搜索，极易漏改（本次需求：'我的日志-44' → 'e日志'）。
+const APP_TITLE = 'e日志'              // 主窗口标题
+const PREVIEW_TITLE = 'e日志-预览'      // 预览窗口标题
+
 // ─── Single instance lock ──────────────────────────
 // Prevent multiple instances of the notifier from running,
 // which would cause self-conflict on ports.
@@ -2184,7 +2190,7 @@ function openMainPage() {
     minWidth: 800,
     minHeight: 480,
     show: false,                 // 先隐藏，splash 渲染完成后由 ready-to-show 显示
-    title: '我的日志-44',           // 44.x 试验版标识（系统标题栏显示文本；网页 document.title 变更不再覆盖）
+    title: APP_TITLE,             // 系统标题栏显示文本；网页 document.title 变更不再覆盖（见下方 page-title-updated）
     frame: true,                 // 使用系统默认标题栏（最小化/最大化/关闭由 OS 提供），与设置/诊断/工作台窗口风格统一
     resizable: true,
     minimizable: true,
@@ -2198,10 +2204,10 @@ function openMainPage() {
     webPreferences: { ...makeWebPrefs(), backgroundThrottling: false, v8CacheOptions: 'bypassHeatCheck' },
   })
 
-  // 固定窗口标题为试验版标识，避免被网页 document.title 覆盖。
+  // 固定窗口标题，避免被网页 document.title 覆盖。
   mainPageWindow.on('page-title-updated', (e) => {
     e.preventDefault()
-    mainPageWindow.setTitle('我的日志-44')
+    mainPageWindow.setTitle(APP_TITLE)
   })
 
   // 关闭即隐藏到托盘（继续当前页面），而非销毁；真正退出由全局 isQuitting 控制。
@@ -4376,7 +4382,7 @@ function openPreviewWindow(rawUrl) {
       frame: true,
       autoHideMenuBar: true,
       backgroundColor: '#0b0d10',
-      title: '我的日志-预览',
+      title: PREVIEW_TITLE,
       icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.ico')),
       webPreferences: {
         ...makeWebPrefs(),
@@ -4387,7 +4393,7 @@ function openPreviewWindow(rawUrl) {
     // 标题锁定（同主窗口径），避免页面 title 覆盖
     w.on('page-title-updated', (e) => {
       e.preventDefault()
-      w.setTitle('我的日志-预览')
+      w.setTitle(PREVIEW_TITLE)
     })
     w.once('ready-to-show', () => { try { w.show() } catch (e) {} })
     w.on('closed', () => { previewWindows.delete(w) })
@@ -4449,11 +4455,24 @@ function createWarmWindow() {
     const w = new BrowserWindow({
       width: 1280, height: 820, minWidth: 800, minHeight: 520,
       show: false, frame: true, autoHideMenuBar: true,
-      backgroundColor: '#0b0d10', title: '我的日志-预览',
+      backgroundColor: '#0b0d10', title: PREVIEW_TITLE,
       icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.ico')),
       webPreferences: { ...makeWebPrefs(), backgroundThrottling: false },
     })
-    w.on('page-title-updated', (e) => { e.preventDefault(); w.setTitle('我的日志-预览') })
+    // ★★ 2026-12-19 W57 关键修复：预热窗**也必须登记进 `previewWindows`**。
+    //
+    // ⚠️ 为什么（实测根因，非推测）：`openPreviewWindow` 只在**自己 new 窗口**那条路径
+    //   `previewWindows.add(w)`；而它开头会 `takeWarmOrCreate` 取用**预热窗**并**提前 return**
+    //   ⇒ 预热窗这条路径从未登记。又因为 `warmUpPreview()` 在启动时就创建一个常驻预热窗，
+    //   **实际展示给用户的预览窗几乎都是预热窗** ⇒ 它不在 `previewWindows` 里 ⇒
+    //   `broadcastToMainPage` 遍历不到 ⇒ **预览窗收不到下载进度**（用户报障的根因）。
+    //   实测：修复前预览窗收到 0 条广播（主窗 7 条）。
+    // ⚠️ 登记在**创建点**（唯一）而非取用点：`takeWarmOrCreate` 复用的是同一个窗口对象，
+    //   故这里加一次即可覆盖「预热 → 被取用 → 再补预热」的每一轮。
+    // ⚠️ `on('closed')` 注销也一并挂上，避免 `previewWindows` 里留已销毁窗口。
+    previewWindows.add(w)
+    w.on('closed', () => { previewWindows.delete(w) })
+    w.on('page-title-updated', (e) => { e.preventDefault(); w.setTitle(PREVIEW_TITLE) })
     w.webContents.setWindowOpenHandler(({ url: u }) => {
       if (isPreviewAllowedUrl(u)) { openPreviewWindow(u); return { action: 'deny' } }
       if (/^https?:/i.test(u || '')) { try { shell.openExternal(u) } catch (e) {} }
@@ -4553,15 +4572,36 @@ function publicDownloadRecord(d) {
   const { item, ...rest } = d
   return rest
 }
-// 把消息推给主页面（网页）。用途：下载进度就地显示在聊天文件消息里（2026-12-11 需求 3①）。
-//   ⚠️ 主窗口可能未就绪 / 正在导航，全部包 try 避免影响下载主流程。
+// 把消息推给**所有已加载的网页窗口**（主窗 + 预览窗，2026-12-19 W57 扩展）。
+//
+// ⚠️ 为什么必须扩到预览窗（用户报障「预览窗点下载，进度不显示、下载完成不消失、取消不生效」）：
+//   改前只发主窗（`mainPageWindow`），而**预览窗**（`previewWindows`，图片/视频预览页）里也有
+//   下载入口（顶部工具栏的「下载」）。它收不到 `DOWNLOAD_PROGRESS` ⇒ 进度恒 null ⇒
+//     ① 进度条永远停在「下载中…」0%（不显示进度）
+//     ② 终态（completed/cancelled/interrupted）也收不到 ⇒ 下载完成后状态不消失
+//     ③ 取消虽已发 IPC（`downloads:cancel` 走的是 invoke，与广播无关），但 UI 收不到终态 ⇒「看起来没生效」
+//   广播过去即可同时修好三者（`useChatLocalFile` 的进度/终态/复位逻辑在同一份实现里）。
+//
+// ⚠️ 主窗仍必须保留（聊天卡片的进度就靠它）；两个窗口是不同 webContents，各自 send 一份。
+// ⚠️ 预览窗可能未就绪 / 正在导航，逐个包 try，绝不影响下载主流程。
 function broadcastToMainPage(msg) {
   try {
-    if (!mainPageWindow || mainPageWindow.isDestroyed()) return
-    const wc = mainPageWindow.webContents
-    if (!wc || wc.isDestroyed()) return
-    wc.send('mainpage-message', msg)
+    if (mainPageWindow && !mainPageWindow.isDestroyed()) {
+      const wc = mainPageWindow.webContents
+      if (wc && !wc.isDestroyed()) wc.send('mainpage-message', msg)
+    }
   } catch (e) { /* 网页未就绪时忽略 */ }
+  // ★ 2026-12-19 W57：同样的消息也推给预览窗（它们同样渲染聊天/预览的下载 UI）
+  try {
+    previewWindows.forEach((w) => {
+      try {
+        if (!w || w.isDestroyed()) return
+        const wc = w.webContents
+        if (!wc || wc.isDestroyed()) return
+        wc.send('mainpage-message', msg)
+      } catch (e) { /* 单个窗口失败不影响其它 */ }
+    })
+  } catch (e) { /* previewWindows 不可用时忽略 */ }
 }
 function publicDownloads() {
   return visibleDownloads().map(({ item, ...rest }) => rest)
