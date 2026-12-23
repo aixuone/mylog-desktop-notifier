@@ -7,12 +7,20 @@ module.exports = {
   // WebSocket 服务端口（起始端口），用于与浏览器扩展通信
   wsPort: 18999,
 
-  // 图标配置（.ico/.png 格式，支持多状态切换 + 闪烁）
+  // 托盘图标配置（分平台）。托盘只有两个状态：已登录（有在线连接）/ 未登录。
+  //   - 不再有 blinking：图标常显、不闪烁（未读数只体现在 tooltip）。
+  //   - Windows 用多尺寸 .ico（系统会按场景取帧，任务栏/托盘都清晰）。
+  //   - macOS 菜单栏不支持 .ico，必须用 PNG；且提供 @2x 变体（`tray-mac@2x.png`）
+  //     让 Electron 在 Retina 上自动取高分辨率表示，否则 16pt 图标会糊。
   icons: {
-    default: 'assets/icon.png',          // 正常状态（已连接）
-    gray:    'assets/icon-gray.ico',      // 灰色状态（未连接/离线/被踢）
-    ringing: 'assets/icon.png',           // 响铃中（与 gray 交替闪烁）
-    unread:  'assets/icon.png'            // 未读消息（与透明图标交替闪烁）
+    win: {
+      default: 'assets/icon.png',           // 已登录（有在线连接）
+      gray:    'assets/icon-gray.ico',      // 未登录 / 离线 / 被踢
+    },
+    darwin: {
+      default: 'assets/tray-mac.png',       // 已登录（彩色、透明底，含 @2x）
+      gray:    'assets/tray-mac-gray.png',  // 未登录（灰色、透明底，含 @2x）
+    },
   },
 
   // 铃声配置

@@ -105,6 +105,99 @@ function addUnreadDot(img) {
   }
 }
 
+/** 近白判定：亮度高且低饱和 —— 用于识别源图的白色底/留白 */
+function isNearWhite(r, g, b) {
+  const lum = (r * 299 + g * 587 + b * 114) / 1000
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b)
+  const sat = mx === 0 ? 0 : (mx - mn) / mx
+  return lum >= 205 && sat <= 0.22
+}
+
+/**
+ * 白底 → 透明（从四边漫水）。
+ * ⚠️ 为什么用漫水而不是「全图把近白像素刷透明」：源图里**图形内部本身有白色元素**
+ *   （如字母/边框留白）。全图刷白会把内部白色一起挖空，图形变残。
+ *   漫水只处理「与图像外边界连通的近白」，内部白色原样保留。
+ */
+function floodUnwhite(img) {
+  const W = img.bitmap.width, H = img.bitmap.height, d = img.bitmap.data
+  const seen = new Uint8Array(W * H)
+  const stack = []
+  for (let x = 0; x < W; x++) { stack.push([x, 0], [x, H - 1]) }
+  for (let y = 0; y < H; y++) { stack.push([0, y], [W - 1, y]) }
+  const visit = (x, y) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return
+    const i = y * W + x
+    if (seen[i]) return
+    const o = i * 4
+    if (!isNearWhite(d[o], d[o + 1], d[o + 2])) return
+    seen[i] = 1
+    d[o + 3] = 0
+    stack.push([x, y])
+  }
+  while (stack.length) { const p = stack.pop(); visit(p[0], p[1]) }
+  // 抗锯齿：与透明区相邻的像素按「接近白」降 alpha，避免锯齿硬边
+  for (let i = 0; i < W * H; i++) {
+    const o = i * 4
+    if (d[o + 3] === 0) continue
+    const lum = (d[o] * 299 + d[o + 1] * 587 + d[o + 2] * 114) / 1000
+    const mx = Math.max(d[o], d[o + 1], d[o + 2]), mn = Math.min(d[o], d[o + 1], d[o + 2])
+    const sat = mx === 0 ? 0 : (mx - mn) / mx
+    const a = Math.max(0, Math.min(1, Math.max((215 - lum) / 70, (sat - 0.08) / 0.3)))
+    d[o + 3] = Math.min(255, Math.round(255 * a))
+  }
+  return img
+}
+
+/**
+ * 生成 macOS 菜单栏托盘图标（透明底 PNG，含 @2x）。
+ * ⚠️ 为什么必须是 PNG：macOS 菜单栏**不支持 .ico**（nativeImage 解析失败 → 空图 → 图标消失）。
+ * ⚠️ 为什么给 @2x：Electron 的 nativeImage 会自动把同名 `x@2x.png` 作为高分辨率表示；
+ *   手动 resize 到 16px 会丢掉 @2x，Retina 上只能放大 → 发糊。
+ */
+async function makeMacTrayIcons(base) {
+  const W = base.bitmap.width, H = base.bitmap.height, d = base.bitmap.data
+  let minx = W, miny = H, maxx = -1, maxy = -1
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = (y * W + x) * 4
+    if (!isNearWhite(d[i], d[i + 1], d[i + 2])) {
+      if (x < minx) minx = x; if (y < miny) miny = y; if (x > maxx) maxx = x; if (y > maxy) maxy = y
+    }
+  }
+  const cw = maxx - minx + 1, chh = maxy - miny + 1
+  const cut = floodUnwhite(base.clone().crop(minx, miny, cw, chh))
+  const side = Math.max(cw, chh)
+  const pad = Math.round(side * 0.08)
+  const canvasSide = side + pad * 2
+  const canvas = new Jimp(canvasSide, canvasSide, 0x00000000)
+  const offX = Math.round((canvasSide - cw) / 2), offY = Math.round((canvasSide - chh) / 2)
+  for (let y = 0; y < chh; y++) for (let x = 0; x < cw; x++) {
+    canvas.setPixelColor(cut.getPixelColor(x, y), x + offX, y + offY)
+  }
+  const gray = (img) => {
+    const g = img.clone()
+    const gd = g.bitmap.data
+    for (let i = 0; i < g.bitmap.width * g.bitmap.height; i++) {
+      const o = i * 4
+      const lum = (gd[o] * 299 + gd[o + 1] * 587 + gd[o + 2] * 114) / 1000
+      const v = Math.round(lum * 0.5 + 140 * 0.5)   // 向浅灰收敛，深浅菜单栏都可见
+      gd[o] = v; gd[o + 1] = v; gd[o + 2] = v
+    }
+    return g
+  }
+  const P1 = 18, P2 = 36   // 菜单栏 16pt：1x 略留呼吸 = 18px，2x = 36px
+  const outs = [
+    ['tray-mac.png', canvas.clone().resize(P1, P1, Jimp.RESIZE_BICUBIC)],
+    ['tray-mac@2x.png', canvas.clone().resize(P2, P2, Jimp.RESIZE_BICUBIC)],
+    ['tray-mac-gray.png', gray(canvas.clone().resize(P1, P1, Jimp.RESIZE_BICUBIC))],
+    ['tray-mac-gray@2x.png', gray(canvas.clone().resize(P2, P2, Jimp.RESIZE_BICUBIC))],
+  ]
+  for (const [name, img] of outs) {
+    await img.writeAsync(path.join(ASSETS_DIR, name))
+    console.log(`  ✓ ${name}  ${img.bitmap.width}x${img.bitmap.height}`)
+  }
+}
+
 async function main() {
   if (!fs.existsSync(SRC_PNG)) {
     console.error(`[generate-icons] ERROR: 源图不存在 ${SRC_PNG}`)
@@ -114,35 +207,45 @@ async function main() {
   console.log('[generate-icons] 读取源图 icon.png ...')
   const base = await Jimp.read(SRC_PNG)
   console.log(`[generate-icons] 源图尺寸 ${base.bitmap.width}x${base.bitmap.height}`)
-  console.log(`[generate-icons] 目标尺寸 ${ICO_SIZES.join('/')}`)
+  const genIco = process.argv.includes('--ico')
 
-  // ── 1. 标准图标（exe / 打包 / 运行时窗口都用它）──
-  {
-    const buf = await makeIco(base)
-    const out = path.join(ASSETS_DIR, 'icon.ico')
-    fs.writeFileSync(out, buf)
-    console.log(`  ✓ icon.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB`)
+  // ── 1/2/4. .ico 系列（exe / 打包 / 运行时窗口 / 旧托盘灰）──
+  //  ⚠️ 默认**不生成**：仓库基线的 icon.ico 是历史产出的 9 帧 BMP（256/128/64/48/40/32/24/20/16），
+  //     而本脚本产出的是 7 帧 PNG-in-ICO。两者尺寸集不同，覆盖会改变 exe/任务栏/安装器图标，
+  //     属于「换应用图标」的范畴，不应被「只想补 mac 托盘图标」的调用顺带改掉。
+  //     确需重做整套 .ico 时显式传 `--ico`。
+  if (genIco) {
+    {
+      const buf = await makeIco(base)
+      fs.writeFileSync(path.join(ASSETS_DIR, 'icon.ico'), buf)
+      console.log(`  ✓ icon.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB`)
+    }
+    {
+      const buf = await makeIco(base, (img) => img.greyscale())
+      fs.writeFileSync(path.join(ASSETS_DIR, 'icon-gray.ico'), buf)
+      console.log(`  ✓ icon-gray.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB`)
+    }
+    {
+      const buf = await makeIco(base, (img) => addUnreadDot(img))
+      fs.writeFileSync(path.join(ASSETS_DIR, 'icon-unread.ico'), buf)
+      console.log(`  ✓ icon-unread.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB  （已废弃：托盘不再用）`)
+    }
+  } else {
+    console.log('  · 跳过 .ico 生成（默认）—— 需整套重做时加 --ico')
   }
 
-  // ── 2. 灰度版（托盘未连接态）──
+  // ── 3. macOS 菜单栏托盘图标（透明底 PNG + @2x）—— **默认生成** ──
+  //    ★ 2026-12-23：托盘已改为「两状态常显（登录/未登录）」，且 mac 不支持 .ico，
+  //      故这里产出 mac 专用的 PNG 对（含 gray 变体）。
   {
-    const buf = await makeIco(base, (img) => img.greyscale())
-    const out = path.join(ASSETS_DIR, 'icon-gray.ico')
-    fs.writeFileSync(out, buf)
-    console.log(`  ✓ icon-gray.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB`)
-  }
-
-  // ── 3. 未读红点版（托盘未读态）──
-  {
-    const buf = await makeIco(base, (img) => addUnreadDot(img))
-    const out = path.join(ASSETS_DIR, 'icon-unread.ico')
-    fs.writeFileSync(out, buf)
-    console.log(`  ✓ icon-unread.ico  ${ICO_SIZES.length} 帧  ${(buf.length / 1024).toFixed(1)} KB`)
+    await makeMacTrayIcons(base)
   }
 
   console.log('[generate-icons] ✅ 全部完成')
   console.log('[generate-icons] 提示：换图标只需替换 assets/icon.png 后重跑本脚本；')
   console.log('[generate-icons]       图标源图建议 512×512 或 1024×1024 的正方形 PNG（带透明通道）。')
+  console.log('[generate-icons]       mac 托盘图标的白底抠除依赖源图**四周为纯白留白**；')
+  console.log('[generate-icons]       若换新 logo，请确认四周留白，否则漫水抠底可能切到图形本体。')
 }
 
 main().catch((err) => {

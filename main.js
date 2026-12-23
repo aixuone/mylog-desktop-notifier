@@ -127,42 +127,52 @@ let screenShareActive = false
 let downloads = []             // 下载任务：[{ id, filename, savePath, url, state, receivedBytes, totalBytes, item }]
 let downloadSeq = 0            // 自增 id
 // ─── Tray icon state management ───────────────────────────
-// States: 'default' (connected, normal) | 'gray' (disconnected) | 'ringing' (incoming call) | 'unread' (unread messages)
-let trayIconState = 'gray'    // Start gray (no connections yet)
-let blinkInterval = null      // setInterval reference for blinking
-let blinkPhase = false        // true = showing alternate icon, false = showing primary icon
-let isRinging = false         // 来电/会议响铃瞬态：结束后必须显式清除，否则 deriveTrayState 会一直返回 ringing
+// ★ 2026-12-23 张旭男需求：托盘图标**常显、不闪烁**，只区分两个状态：
+//     'default' = 已登录（有在线连接）  |  'gray' = 未登录（无连接/离线/被踢）
+//   已移除 'ringing'（来电/会议不再换图标）与 'unread'（未读数只体现在 tooltip）。
+let trayIconState = 'gray'    // 启动即为 'gray'（尚无连接）
 
-// Pre-loaded nativeImage cache for tray icons (avoids disk I/O on every blink)
+// Pre-loaded nativeImage cache for tray icons
 const iconCache = {}
 
-function loadIconCache() {
-  for (const [key, relPath] of Object.entries(config.icons)) {
-    const fullPath = path.join(__dirname, relPath)
-    if (fs.existsSync(fullPath)) {
-      iconCache[key] = nativeImage.createFromPath(fullPath)
-      console.log('[Tray] Loaded icon:', key, '→', relPath)
-    } else {
-      console.warn('[Tray] Icon file not found:', fullPath)
-    }
-  }
-  // Fallback: if gray icon missing, create from default by desaturating
-  if (!iconCache.gray && iconCache.default) {
-    iconCache.gray = iconCache.default
-  }
+/**
+ * 托盘图标路径：按平台取 config.icons 的对应分组。
+ * ⚠️ macOS 菜单栏**不支持 .ico**（nativeImage 解析失败 → 空图 → 图标消失），
+ *   故 config.icons.darwin 只给 PNG；Windows 用 .ico 以保证多尺寸清晰。
+ */
+function trayIconPaths() {
+  const groups = config.icons || {}
+  const g = (process.platform === 'darwin' ? groups.darwin : groups.win)
+  if (g) return g
+  // 兜底：老配置（平铺 4 态）——只取 default/gray，避免 undefined
+  return { default: groups.default, gray: groups.gray }
+}
 
-  // Generate transparent icon for "unread" blinking (toggles default ↔ transparent)
-  const TRANSPARENT_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
-  const transBase = nativeImage.createFromBuffer(Buffer.from(TRANSPARENT_PNG_B64, 'base64'))
-  if (transBase && !transBase.isEmpty() && iconCache.default) {
-    const sz = iconCache.default.getSize()
-    if (sz.width > 0 && sz.height > 0) {
-      iconCache.transparent = transBase.resize({ width: sz.width, height: sz.height })
+function loadIconCache() {
+  const paths = trayIconPaths()
+  for (const [key, relPath] of Object.entries(paths)) {
+    if (!relPath) { console.warn('[Tray] 图标未配置:', key); continue }
+    const fullPath = path.join(__dirname, relPath)
+    if (!fs.existsSync(fullPath)) {
+      console.warn('[Tray] Icon file not found:', fullPath)
+      continue
+    }
+    try {
+      const img = nativeImage.createFromPath(fullPath)
+      if (!img || img.isEmpty()) {
+        // ★ 关键兜底：格式不被当前平台支持（如 mac 上给了 .ico）→ 不可 setImage，
+        //   否则托盘图标会变成空白、看起来像"消失了"。
+        console.warn('[Tray] 图标解析为空（格式不被本平台支持？）:', key, relPath)
+        continue
+      }
+      iconCache[key] = img
+      console.log('[Tray] Loaded icon:', key, '→', relPath, img.getSize())
+    } catch (e) {
+      console.warn('[Tray] 图标加载异常:', key, e && e.message)
     }
   }
-  if (!iconCache.transparent) {
-    iconCache.transparent = transBase
-  }
+  // 兜底链：gray 缺失 → 用 default；default 也缺失 → 两者同为 null，由 setTrayState 兜底
+  if (!iconCache.gray && iconCache.default) iconCache.gray = iconCache.default
 }
 
 // ─── 单色关机(电源)图标：零依赖手写 PNG 编码 ─────────────
@@ -273,90 +283,56 @@ function markClientOffline(ws, reason) {
   updateTrayMenu()
 
   // If no more connected clients and not ringing → switch to gray with reason in tooltip
-  if (!hasConnectedClients() && !isRinging) {
+  if (!hasConnectedClients()) {
     setTrayState('gray')
     tray?.setToolTip(`e日志-通知助手 | ${reason}`)
   }
 }
 
 /**
- * Set tray icon state with optional blinking.
- * - 'default':  solid default icon (no blink)
- * - 'gray':     solid gray icon (no blink)
- * - 'ringing':  solid ringing icon (NO blink — 来电/会议期间不闪烁)
- * - 'unread':   ONLY blink condition: default ↔ transparent (500ms)
+ * Set tray icon state.
+ * ★ 2026-12-23：只有两个状态，均**常显不闪烁**。
+ * - 'default': 已登录（有在线连接）→ 彩色图标
+ * - 'gray':    未登录（无连接/离线/被踢）→ 灰色图标
  */
 function setTrayState(state) {
   if (!tray) return
 
-  // Stop any existing blink
-  if (blinkInterval) {
-    clearInterval(blinkInterval)
-    blinkInterval = null
+  // 只认这两个状态；传入其它值一律按连接状态推导（兼容旧调用点）
+  if (state !== 'default' && state !== 'gray') {
+    console.warn('[Tray] 已废弃的状态，改用 deriveTrayState():', state)
+    state = deriveTrayState()
   }
-  blinkPhase = false
 
   const prevState = trayIconState
   trayIconState = state
-  isRinging = (state === 'ringing')
 
-  switch (state) {
-    case 'default':
-      tray.setImage(trayIcon(iconCache.default || iconCache.ringing || iconCache.unread))
-      break
-
-    case 'gray':
-      tray.setImage(trayIcon(iconCache.gray || iconCache.default))
-      break
-
-    case 'ringing':
-      // 来电/会议期间：显示静态彩色图标，不闪烁（按需求：闪烁仅在「有未读消息」时触发）
-      tray.setImage(trayIcon(iconCache.ringing || iconCache.default))
-      break
-
-    case 'unread':
-      // 不闪烁：始终显示静态彩色图标（按需求：托盘图标关闭闪烁、保持一直显示）。
-      // 仅靠图标无法表达"有未读"，未读数改由 UPDATE_UNREAD_COUNT 文案(托盘 tooltip)体现。
-      if (blinkInterval) { clearInterval(blinkInterval); blinkInterval = null }
-      tray.setImage(trayIcon(iconCache.default))
-      break
-
-    default:
-      console.warn('[Tray] Unknown state:', state)
-      tray.setImage(trayIcon(iconCache.default))
+  if (state === 'default') {
+    tray.setImage(trayIcon(iconCache.default || iconCache.gray))
+  } else {
+    tray.setImage(trayIcon(iconCache.gray || iconCache.default))
   }
 
-  if (prevState !== state) {
-    console.log('[Tray] Icon state:', prevState, '→', state)
-  }
+  if (prevState !== state) console.log('[Tray] Icon state:', prevState, '→', state)
   // 标题栏连接状态与托盘图标同源
   try { pushTitlebarStatus() } catch (e) {}
 }
 
-/** 来电/会议提醒结束后，显式清除响铃瞬态并恢复真实图标状态 */
-function endRingingState() {
-  isRinging = false
-  setTrayState(deriveTrayState())
-}
-
-/** Derive the correct icon state based on current conditions */
+/** 按当前条件推导图标状态：有在线连接 = 已登录，否则未登录 */
 function deriveTrayState() {
-  // Priority: ringing > unread(IM+邮件) > default/gray
-  if (isRinging) return 'ringing'  // Don't auto-override ringing
-  if (unreadCount > 0 || emailUnread > 0) return 'unread'
   return hasConnectedClients() ? 'default' : 'gray'
 }
 
 let unreadCount = 0
 
 // ─── Cross-platform tray icon helper ─────────────────────
-// macOS menu bar icons should be 16×16 (template image); Windows uses native size
+// macOS 菜单栏：用**彩色、透明底** PNG（已按 config.icons.darwin 配置）。
+//   注意：mac 菜单栏惯例是单色 template，但本产品要求保留彩色品牌色（2026-12-23 决定）。
+//   nativeImage 会自动使用同名 @2x 文件作为高分辨率表示，故这里**不要**再 resize——
+//   手动 resize 会丢掉 @2x，导致 Retina 上必须缩放、图标发糊。
+// Windows：直接用多尺寸 .ico（系统按场景取帧）。
 function trayIcon(img) {
-  if (!img) return img
-  if (process.platform === 'darwin') {
-    return img.resize({ width: 16, height: 16 })
-  }
-  return img
+  return img || null
 }
 
 // User info from browser - supports multiple users (keyed by ws client id)
@@ -1075,15 +1051,9 @@ function downloadUserIcon(iconUrl) {
 
 function updateUnreadCount(count) {
   unreadCount = Math.max(0, count)
-  // ringing 状态优先级最高，不自动覆盖
-  if (trayIconState === 'ringing') return
-
-  if (unreadCount > 0) {
-    setTrayState('unread')
-  } else if (trayIconState === 'unread') {
-    setTrayState(deriveTrayState())
-  }
-
+  // ★ 2026-12-23：未读数**不再改变托盘图标**（图标只区分登录/未登录，且常显不闪）。
+  //   未读数只体现在 tooltip；图标状态由连接状态推导。
+  setTrayState(deriveTrayState())
   updateTrayTooltip()
 }
 
@@ -1123,11 +1093,8 @@ function applyEmailUnread(count) {
     // ① 网页侧栏「邮箱」角标（红点+数字）——同一条链路的消费方之一。
     //    仅变化时推；网页每次加载完成由 mainPageWindow did-finish-load 补推初值。
     pushEmailUnreadToWeb()
-    // ② 托盘图标：邮件未读也要能显示"未读"状态（ringing 优先级最高，不覆盖）
-    if (trayIconState !== 'ringing') {
-      if (emailUnread > 0 || unreadCount > 0) setTrayState('unread')
-      else if (trayIconState === 'unread') setTrayState(deriveTrayState())
-    }
+    // ② ★ 2026-12-23：邮件未读**不再切换托盘图标**（图标只区分登录/未登录且常显）。
+    //   未读数只体现在 tooltip + 菜单文案。
     // ③ 托盘 tooltip + 菜单文案（菜单是快照，不会自动刷新，必须重建）
     updateTrayTooltip()
     // ★ 2026-12-11：菜单里的「邮箱 (N 封未读)」文案依赖 emailUnread，
@@ -1949,7 +1916,6 @@ app.on('before-quit', () => {
   // 退出前把邮箱 SSO 会话落盘（关窗时已存过，这里兜底确保最新）
   saveEmailSession()
   stopStaleCleanup()
-  if (blinkInterval) { clearInterval(blinkInterval); blinkInterval = null }
   // Force-close all WebSocket connections
   if (wsServer) {
     wsServer.clients.forEach(client => client.close())
@@ -2681,8 +2647,8 @@ function startWSServer() {
           connectedClients.delete(ws)
         }
 
-        // If no more connected clients and not ringing → switch to gray
-        if (!hasConnectedClients() && trayIconState !== 'ringing') {
+        // 无在线连接 → 切灰（未登录态）
+        if (!hasConnectedClients()) {
           setTrayState('gray')
         }
       } else {
@@ -2742,7 +2708,8 @@ function handleBrowserMessage(ws, msg) {
       }
       // 来电/会议弹窗永远不隐藏：模式设置只决定铃声是否静音（在 showCallWindow/showMeetingWindow
       // 中由 ringtoneResolver 返回 null 控制），弹窗本身始终展示，由网页端承载通话 UI。
-      setTrayState('ringing')
+      // ★ 2026-12-23：来电/会议**不再更改托盘图标**（图标只区分登录/未登录且常显不闪）。
+      //   来电的提醒由弹窗 + 铃声承担。
       if (msg.payload.callType === 'meeting') {
         showMeetingWindow(msg.payload, ws)
       } else {
@@ -3052,7 +3019,6 @@ function showCallWindow(payload, ws) {
   const timer = setTimeout(() => {
     if (callWindow && !callWindow.isDestroyed() && callWindow.isVisible()) {
       closeCallWindow()
-      endRingingState()
       if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({
           type: 'USER_ACTION',
@@ -3140,7 +3106,6 @@ function showMeetingWindow(payload, ws) {
   const timer = setTimeout(() => {
     if (meetingWindow && !meetingWindow.isDestroyed() && meetingWindow.isVisible()) {
       closeMeetingWindow()
-      endRingingState()
       if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({
           type: 'USER_ACTION',
@@ -3215,7 +3180,6 @@ ipcMain.on('call-action', (event, action) => {
     })
   }
   closeCallWindow()
-  endRingingState()
 })
 
 ipcMain.on('meeting-action', (event, action) => {
@@ -3235,7 +3199,6 @@ ipcMain.on('meeting-action', (event, action) => {
     })
   }
   closeMeetingWindow()
-  endRingingState()
 })
 
 ipcMain.on('open-browser', (event, url) => {
@@ -5312,7 +5275,6 @@ function quitApp() {
   isQuitting = true
   stopStaleCleanup()
   stopReminderEngine()
-  if (blinkInterval) { clearInterval(blinkInterval); blinkInterval = null }
 
   // Force-close all WebSocket connections immediately
   if (wsServer) {
