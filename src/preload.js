@@ -337,6 +337,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   /** 将图片字节写入系统剪贴板（主进程原生 clipboard.writeImage），供粘贴到钉钉 / 其他会话 */
   copyImage: (buffer) => ipcRenderer.invoke('clipboard:copy-image', buffer),
 
+  // ─── 截图工具（聊天输入框工具栏「截图」胶囊，需求 5）──────────
+  /**
+   * 触发一次截图（与全局快捷键同一条链路：主进程 screenshot.triggerCapture）。
+   * @returns {Promise<{ok:boolean, reason?:string}>} ok=false 表示截图能力不可用（未初始化/失败）。
+   * 网页胶囊左键点此；失败时网页降级为不报错。
+   */
+  triggerScreenshot: () => ipcRenderer.invoke('screenshot:trigger'),
+  /**
+   * 查询截图能力状态。
+   * @returns {Promise<{available:boolean, hotkey:string, accel:string}>}
+   *   available=true 才渲染截图按钮；hotkey 为**当前实际生效**快捷键的可读文案（弹窗展示用）。
+   */
+  getScreenshotState: () => ipcRenderer.invoke('screenshot:get-state'),
+
   // ─── 画板「真·OS 全屏」覆盖窗口 ──────────────
   /** 网页端：请求开关画板全屏覆盖窗口 */
   boardOverlayToggle: () => ipcRenderer.send('board-overlay:toggle'),

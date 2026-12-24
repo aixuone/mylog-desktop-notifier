@@ -3982,6 +3982,32 @@ function getEmailWebState() {
 }
 ipcMain.handle('email:get-web-state', () => getEmailWebState())
 
+// ─── 聊天输入框工具栏「截图」（需求 5，2026-12-24）───────────────────────
+// 网页胶囊按钮（仅桌面端渲染）：
+//   · 左键直接触发截图（与全局快捷键同一条链路 screenshot.triggerCapture）
+//   · 右侧小三角展开弹窗，显示**当前实际生效**的快捷键（可能因占用回退，必须如实回显）
+// 能力查询：网页启动/挂载时 invoke 一次，拿 available + 可读 hotkey 文案。
+ipcMain.handle('screenshot:trigger', () => {
+  try {
+    if (!screenshot.isReady || !screenshot.isReady()) {
+      return { ok: false, reason: 'unavailable' }
+    }
+    screenshot.triggerCapture()
+    return { ok: true }
+  } catch (e) {
+    console.log('[Screenshot] web trigger failed: ' + (e && e.message))
+    return { ok: false, reason: (e && e.message) || 'error' }
+  }
+})
+ipcMain.handle('screenshot:get-state', () => {
+  try {
+    const st = (screenshot.getWebState && screenshot.getWebState()) || {}
+    return { available: !!st.available, hotkey: st.hotkey || '', accel: st.accel || '' }
+  } catch (e) {
+    return { available: false, hotkey: '', accel: '' }
+  }
+})
+
 function notifyEmailLoginExpired() {
   if (emailLoginExpiredNotified) return
   emailLoginExpiredNotified = true
@@ -4108,9 +4134,25 @@ async function pollEmailUnread() {
   try {
     const raw = await wc.executeJavaScript(EMAIL_UNREAD_PROBE, true)
     // 探针约定：>=0 的整数 = 明确读数；null/undefined/NaN = 不可信（页面未就绪/登录页/无未读标记）
-    // 原则「宁可漏报，绝不误报」：不可信时**不更新任何状态、不触发通知**，等下一轮。
+    // 原则「宁可漏报，绝不误报」：不可信时**不得据此通知**。
+    // ★ 2026-12-24（需求 1 修复）：区分两种「不可信」，不再一律静默跳过——
+    //   ① 已连接业务页但标题不含未读数 → 明确表达「已连接、0 未读」（用户能区分
+    //      「没未读」与「没跑起来」）。② 未连接（登录页/无会话）→ 不表达未读数，
+    //      交由连接态（侧栏灰断开图标）呈现。
+    //   ⚠️ 关键安全约束：本分支**只影响显示**（applyEmailUnread 仅刷新未读数/托盘/菜单），
+    //      **绝不触碰** emailUnreadSeen / emailNotifiedUnread 这两个通知水位——
+    //      否则「先表达 0 再读到真实未读」会被当成"新邮件"误弹（见下方基线说明）。
     if (raw === null || raw === undefined || raw === '' || !isFinite(Number(raw))) {
-      console.log('[Mail] unread probe: 未取得可信未读数（跳过本轮，不通知）')
+      if (isEmailConnected()) {
+        applyEmailUnread(0)
+        // 与 web 端 SideTab 三态协调：显式再推一次连接态，确保侧栏呈现「已连接（蓝）+ 0 未读」
+        // （而非因推空/重挂载而落在「断开（灰）」）。applyEmailUnread 仅在变化时推未读数，
+        // 故这里补推连接态是必要的。
+        pushEmailConnectionToWeb()
+        console.log('[Mail] unread probe: 已连接但标题不含未读数 → 明确表达 0（不触碰通知水位）')
+      } else {
+        console.log('[Mail] unread probe: 未连接（登录页/无会话）→ 不表达未读数')
+      }
       return
     }
     const count = Math.max(0, Math.floor(Number(raw)))
