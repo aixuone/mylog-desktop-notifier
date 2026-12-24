@@ -115,6 +115,10 @@ let emailUnreadSeen = null     // 上次观测到的未读数（null=尚未建�
 let emailNotifiedUnread = 0    // 已通知到的未读数（同一/更低未读数不重复轰炸）
 let emailUnreadTimer = null    // 轮询定时器
 let emailPollInFlight = false  // 防止慢查询导致轮询重叠
+// 是否读到「可信未读数」：null=尚未判定 / true=可信 / false=未知（已连接但标题不含未读数）。
+// 供侧栏区分「已连接、0 未读」与「已连接、读不到」——两者视觉上必须不同（需求 1 二轮补强）。
+// 用三态（null）避免「首次判定前」被误报成「读不到」。
+let emailUnreadKnown = null
 let lastSharedScreen = null    // 共享源（选源窗口路径，优先级高）：{ type:'screen'|'window', displayId, name }
 let shimShareSource = null     // 共享源（shim 路径：SDK 实际共享的那个源，桌面端的主路径）
 // 本机（桌面端）当前是否真的在共享屏幕。
@@ -1082,6 +1086,22 @@ function updateTrayTooltip() {
 function pushEmailUnreadToWeb() {
   if (!mainPageWindow || mainPageWindow.isDestroyed()) return
   try { mainPageWindow.webContents.send('email-unread-changed', emailUnread) } catch (e) {}
+}
+
+// 「未读数是否可信」→ 网页（侧栏区分「已连接、0 未读」与「已连接、读不到」）。
+// 语义：true = 读到了可信未读数（含明确 0）；false = 未知（已连接但标题不含未读数）。
+// 仅在变化时推送，避免每轮刷屏；网页每次加载完成由 mainPageWindow did-finish-load 补推初值。
+// ⚠️ 尚未判定（emailUnreadKnown === null）时不推，避免首次判定前把 web 误报成「读不到」。
+function pushEmailUnreadKnownToWeb() {
+  if (emailUnreadKnown === null) return
+  if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+  try { mainPageWindow.webContents.send('email-unread-known-changed', !!emailUnreadKnown) } catch (e) {}
+}
+function setEmailUnreadKnown(v) {
+  const next = !!v
+  if (next === emailUnreadKnown) return
+  emailUnreadKnown = next
+  pushEmailUnreadKnownToWeb()
 }
 
 // 邮件未读数变化 → 刷新托盘图标/提示 + 推送网页（不重复轰炸通知；通知逻辑见 pollEmailUnread）
@@ -2309,6 +2329,8 @@ function openMainPage() {
       // 而它只在数值**变化**时推送。若邮箱轮询先于网页加载完成（后台常驻场景必然如此），
       // 网页就会永远拿不到初值 → 角标不显示。故每次页面加载完成都补推一次当前值。
       try { pushEmailUnreadToWeb() } catch (e) { /* noop */ }
+      // 补推「未读数是否可信」初值：侧栏据此区分「已连接、0 未读」与「已连接、读不到」。
+      try { pushEmailUnreadKnownToWeb() } catch (e) { /* noop */ }
       // 补推邮箱连接状态初值：侧栏邮箱图标三态（连接/断开/未读）的数据源
       try { pushEmailConnectionToWeb() } catch (e) { /* noop */ }
     })
@@ -3978,7 +4000,7 @@ function pushEmailConnectionToWeb() {
 // 本地 ref 被重置为默认值(false/0)，而主进程 did-finish-load 补推可能早于订阅注册 → 角标误显示「断开」。
 // 由渲染层订阅后 invoke 一次，以主进程权威状态为准。
 function getEmailWebState() {
-  return { connected: isEmailConnected(), unread: Math.max(0, Number(emailUnread) || 0), authExpired: !!emailLoginExpiredNotified }
+  return { connected: isEmailConnected(), unread: Math.max(0, Number(emailUnread) || 0), unreadKnown: emailUnreadKnown === null ? true : !!emailUnreadKnown, authExpired: !!emailLoginExpiredNotified }
 }
 ipcMain.handle('email:get-web-state', () => getEmailWebState())
 
@@ -4135,27 +4157,35 @@ async function pollEmailUnread() {
     const raw = await wc.executeJavaScript(EMAIL_UNREAD_PROBE, true)
     // 探针约定：>=0 的整数 = 明确读数；null/undefined/NaN = 不可信（页面未就绪/登录页/无未读标记）
     // 原则「宁可漏报，绝不误报」：不可信时**不得据此通知**。
-    // ★ 2026-12-24（需求 1 修复）：区分两种「不可信」，不再一律静默跳过——
-    //   ① 已连接业务页但标题不含未读数 → 明确表达「已连接、0 未读」（用户能区分
-    //      「没未读」与「没跑起来」）。② 未连接（登录页/无会话）→ 不表达未读数，
-    //      交由连接态（侧栏灰断开图标）呈现。
+    // ★ 2026-12-24（需求 1 修复，二轮补强）：区分两种「不可信」，且**两条分支都推连接态**：
+    //   ① 已连接业务页但标题不含未读数 → 明确表达「已连接、0 未读」。
+    //   ② 未连接（登录页/无会话）→ web 落到「断开（灰）」态。
+    //   ★★ 为什么未连接分支**也必须推送**（真因）：`pushEmailConnectionToWeb()` 原先只在
+    //      `mainPageWindow.did-finish-load` 与 `checkEmailLoginState()`（URL 变化）被调；
+    //      登录失效后邮箱页**停在登录页、URL 不再变化** ⇒ 再也不推 ⇒ web 侧栏停在
+    //      「最后一次推送时的状态」（首次加载 hasSavedEmailSession() 为真 → 恒显「已连接（蓝）」）。
+    //      邮箱 keepalive `reload()` 触发的是**它自己**的 did-finish-load，**不**补推主窗。
+    //      ⇒ 本 20s 轮询的不可信分支是**唯一能周期性纠偏**的时机，必须两条分支都推。
     //   ⚠️ 关键安全约束：本分支**只影响显示**（applyEmailUnread 仅刷新未读数/托盘/菜单），
     //      **绝不触碰** emailUnreadSeen / emailNotifiedUnread 这两个通知水位——
     //      否则「先表达 0 再读到真实未读」会被当成"新邮件"误弹（见下方基线说明）。
     if (raw === null || raw === undefined || raw === '' || !isFinite(Number(raw))) {
-      if (isEmailConnected()) {
+      const connected = isEmailConnected()
+      if (connected) {
+        // 已连接但读不到未读数：unknown=true（web 侧栏会给出可辨识弱提示），未读数表达为 0。
+        setEmailUnreadKnown(false)
         applyEmailUnread(0)
-        // 与 web 端 SideTab 三态协调：显式再推一次连接态，确保侧栏呈现「已连接（蓝）+ 0 未读」
-        // （而非因推空/重挂载而落在「断开（灰）」）。applyEmailUnread 仅在变化时推未读数，
-        // 故这里补推连接态是必要的。
-        pushEmailConnectionToWeb()
         console.log('[Mail] unread probe: 已连接但标题不含未读数 → 明确表达 0（不触碰通知水位）')
       } else {
-        console.log('[Mail] unread probe: 未连接（登录页/无会话）→ 不表达未读数')
+        console.log('[Mail] unread probe: 未连接（登录页/无会话）→ 表达断开态（不触碰通知水位）')
       }
+      // 两条分支都推连接态：绕开「URL 不变就不推」的死角，周期性把 web 侧栏纠偏到真实状态。
+      pushEmailConnectionToWeb()
       return
     }
     const count = Math.max(0, Math.floor(Number(raw)))
+    // 读到了可信未读数（含明确 0）→ known=true（web 侧栏回到「已连接（蓝）」无弱提示）。
+    setEmailUnreadKnown(true)
     // 基线：第一次观测只记录，不通知（避免把历史未读当成"新邮件"轰炸）
     if (emailUnreadSeen === null) {
       emailUnreadSeen = count

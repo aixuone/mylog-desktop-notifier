@@ -321,6 +321,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
    */
   onEmailUnread: (callback) => ipcRenderer.on('email-unread-changed', (_, count) => callback(count)),
   /**
+   * 订阅「未读数是否可信」（侧栏区分「已连接、0 未读」与「已连接、读不到」的数据源）。
+   * 语义：true = 读到了可信未读数（含明确 0）；false = 未知（已连接但标题不含未读数）。
+   * 触发时机：变化时推送 + 页面每次加载完成补推一次当前值。
+   */
+  onEmailUnreadKnown: (callback) => ipcRenderer.on('email-unread-known-changed', (_, known) => callback(!!known)),
+  /**
    * 订阅「邮箱登录态是否失效」（侧栏「邮箱」角标变红叹号的数据源）。
    * 语义：true = 登录已过期，需重登；false = 正常。
    */
