@@ -97,6 +97,10 @@ let isQuitting = false
 let currentWsPort = config.wsPort
 let currentHttpPort = 0
 const version = config.version
+// 「截图时隐藏 e日志窗口」的临时状态（2026-12-25）：
+//   记录截图前的可见/最小化态，截图结束后据此精确恢复 ——
+//   若用户本来就把窗口收在托盘（不可见），截图后不应擅自弹出来。
+const screenshotHideState = { wasVisible: false, wasMinimized: false }
 
 // ─── Feature module instances (assigned in whenReady) ──
 let ringtoneResolver = null
@@ -1844,6 +1848,35 @@ app.whenReady().then(() => {
       const scRes = screenshot.init({
         hotkey: (settingsStore.get() && settingsStore.get().screenshotHotkey) || '',
         log: (m) => { try { console.log(m) } catch (e) {} },
+        // ── 「截图时隐藏 e日志窗口」（2026-12-25 张旭男需求，默认勾选）─────────
+        // 目的：截进去的应该是「别的内容」，不是 e日志自己。
+        // 设计：这里只注入「怎么做」，开关状态的读取交给 shouldHideWindow（实时读设置）
+        //   ⇒ 用户在胶囊弹窗里改勾选，下一次截图即生效，无需重启。
+        shouldHideWindow: () => {
+          try {
+            const s = settingsStore.get()
+            // 缺省 true（产品口径：默认勾选）
+            return !s || s.screenshotHideWindow !== false
+          } catch (e) { return true }
+        },
+        hideForCapture: () => {
+          if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+          // 记录原可见性：若用户本来就把它藏在托盘（不可见），截图后不应擅自弹出来
+          screenshotHideState.wasVisible = mainPageWindow.isVisible()
+          screenshotHideState.wasMinimized = mainPageWindow.isMinimized()
+          if (screenshotHideState.wasVisible) mainPageWindow.hide()
+        },
+        restoreAfterCapture: () => {
+          if (!mainPageWindow || mainPageWindow.isDestroyed()) return
+          // 只在「截图前本来是可见的」情况下恢复 —— 否则会把用户刻意收起的窗口弹出来
+          if (screenshotHideState.wasVisible) {
+            try { mainPageWindow.show() } catch (e) {}
+            // 恢复最小化态（若截图前是最小化的）
+            if (screenshotHideState.wasMinimized) { try { mainPageWindow.minimize() } catch (e) {} }
+          }
+          screenshotHideState.wasVisible = false
+          screenshotHideState.wasMinimized = false
+        },
       })
       if (scRes && scRes.ok) console.log('[Screenshot] Ready | hotkey=' + scRes.accel)
       else console.warn('[Screenshot] 未启用（' + (scRes && scRes.reason) + '）')
@@ -4024,9 +4057,23 @@ ipcMain.handle('screenshot:trigger', () => {
 ipcMain.handle('screenshot:get-state', () => {
   try {
     const st = (screenshot.getWebState && screenshot.getWebState()) || {}
-    return { available: !!st.available, hotkey: st.hotkey || '', accel: st.accel || '' }
+    // hideWindow：截图胶囊弹窗里的勾选框需要回显（默认 true）
+    return { available: !!st.available, hotkey: st.hotkey || '', accel: st.accel || '', hideWindow: st.hideWindow !== false }
   } catch (e) {
-    return { available: false, hotkey: '', accel: '' }
+    return { available: false, hotkey: '', accel: '', hideWindow: true }
+  }
+})
+// 「截图时隐藏 e日志窗口」勾选框（2026-12-25）：网页改完即时生效
+//   ⚠️ 只允许改这一个布尔字段，不开放任意 settings 写入（避免网页侧越权改其它设置）。
+ipcMain.handle('screenshot:set-hide-window', (event, value) => {
+  try {
+    const on = value !== false
+    settingsStore.set({ screenshotHideWindow: on })
+    console.log('[Screenshot] 截图时隐藏窗口 = ' + (on ? '开' : '关'))
+    return { ok: true, hideWindow: on }
+  } catch (e) {
+    console.log('[Screenshot] 保存隐藏窗口开关失败: ' + (e && e.message))
+    return { ok: false, reason: (e && e.message) || 'error' }
   }
 })
 

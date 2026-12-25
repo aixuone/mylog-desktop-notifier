@@ -352,10 +352,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   triggerScreenshot: () => ipcRenderer.invoke('screenshot:trigger'),
   /**
    * 查询截图能力状态。
-   * @returns {Promise<{available:boolean, hotkey:string, accel:string}>}
-   *   available=true 才渲染截图按钮；hotkey 为**当前实际生效**快捷键的可读文案（弹窗展示用）。
+   * @returns {Promise<{available:boolean, hotkey:string, accel:string, hideWindow:boolean}>}
+   *   available=true 才渲染截图按钮；hotkey 为**当前实际生效**快捷键的可读文案（弹窗展示用）；
+   *   hideWindow = 「截图时隐藏 e日志窗口」开关状态（胶囊弹窗勾选框回显，默认 true）。
    */
   getScreenshotState: () => ipcRenderer.invoke('screenshot:get-state'),
+  /**
+   * 设置「截图时隐藏 e日志窗口」（2026-12-25）。
+   * @param {boolean} value true=截图前隐藏主窗、截完恢复（默认）；false=不隐藏
+   * @returns {Promise<{ok:boolean, hideWindow?:boolean, reason?:string}>}
+   */
+  setScreenshotHideWindow: (value) => ipcRenderer.invoke('screenshot:set-hide-window', !!value),
 
   // ─── 画板「真·OS 全屏」覆盖窗口 ──────────────
   /** 网页端：请求开关画板全屏覆盖窗口 */
