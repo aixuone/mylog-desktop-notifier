@@ -321,6 +321,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
    */
   onEmailUnread: (callback) => ipcRenderer.on('email-unread-changed', (_, count) => callback(count)),
   /**
+   * 订阅「未读数是否可信」（侧栏区分「已连接、0 未读」与「已连接、读不到」的数据源）。
+   * 语义：true = 读到了可信未读数（含明确 0）；false = 未知（已连接但标题不含未读数）。
+   * 触发时机：变化时推送 + 页面每次加载完成补推一次当前值。
+   */
+  onEmailUnreadKnown: (callback) => ipcRenderer.on('email-unread-known-changed', (_, known) => callback(!!known)),
+  /**
    * 订阅「邮箱登录态是否失效」（侧栏「邮箱」角标变红叹号的数据源）。
    * 语义：true = 登录已过期，需重登；false = 正常。
    */
@@ -336,6 +342,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ─── Clipboard (复制图片到系统剪贴板) ──────────
   /** 将图片字节写入系统剪贴板（主进程原生 clipboard.writeImage），供粘贴到钉钉 / 其他会话 */
   copyImage: (buffer) => ipcRenderer.invoke('clipboard:copy-image', buffer),
+
+  // ─── 截图工具（聊天输入框工具栏「截图」胶囊，需求 5）──────────
+  /**
+   * 触发一次截图（与全局快捷键同一条链路：主进程 screenshot.triggerCapture）。
+   * @returns {Promise<{ok:boolean, reason?:string}>} ok=false 表示截图能力不可用（未初始化/失败）。
+   * 网页胶囊左键点此；失败时网页降级为不报错。
+   */
+  triggerScreenshot: () => ipcRenderer.invoke('screenshot:trigger'),
+  /**
+   * 查询截图能力状态。
+   * @returns {Promise<{available:boolean, hotkey:string, accel:string}>}
+   *   available=true 才渲染截图按钮；hotkey 为**当前实际生效**快捷键的可读文案（弹窗展示用）。
+   */
+  getScreenshotState: () => ipcRenderer.invoke('screenshot:get-state'),
 
   // ─── 画板「真·OS 全屏」覆盖窗口 ──────────────
   /** 网页端：请求开关画板全屏覆盖窗口 */
