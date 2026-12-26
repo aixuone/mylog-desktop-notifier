@@ -4163,17 +4163,48 @@ function currentEmailPollMs() {
   } catch (e) { return EMAIL_POLL_MS_HIDDEN }
 }
 
-// 注入到邮箱页面的只读探针：**只读页面标题**，交给纯函数 evaluateUnreadProbe 解析
-// （见 lib/emailUnreadProbe.js）。返回：>=0 的明确未读数，或 null（不可信 → 调用方不得通知）。
-// ★ 保守模式（终验第 4 轮）：DOM 嗅探路径**已整体移除**——其三处误报（DOM 位数不对称 /
-//   「总·全部未读」语义 / 跨文件夹取 max）无法用正则收敛，且「无法可靠区分是哪个文件夹」
-//   是**根本性**缺陷（连单个 `unread-draft` 也会被当成收件箱未读）。按「宁可漏报，绝不误报」，
-//   本探针**只信标题**。功能的**边界**即：未读数**只能从标题获取**；标题不含未读数 → 返回 null → 不通知。
-// 只读取 title，不修改页面、不接触登录态，注入风险极低。
+// 注入到邮箱页面的只读探针：**DOM data 属性语义锚定**（主）+ 页面标题（兜底），
+// 交给纯函数 evaluateUnreadProbe 解析（见 lib/emailUnreadProbe.js）。
+// 返回结构化对象：{ value: <>=0 的未读数 | null>, navRows: <导航行数量> }。
+// ★ 2026-12-26 重构（需求：无论如何都能读到并显示未读数，且兼容 3000+/过万）：
+//   · 主路径读 DOM：`data-navigation-row-label`（标签）+ `data-navigation-row-trailing-value`（数值）。
+//     这对 data 属性是**语义化契约**（非 styled-components 运行时哈希 class，发版会变），
+//     故稳定；且**无位数上限**，3000/50000 都能读。
+//   · 兜底读标题（位数放宽到 4 位），覆盖 DOM 结构改版/label 改名等场景。
+//   · navRows 用于区分「已进业务页（未读为 0 时未读行可能被页面隐藏 → 应表达 0）」
+//     与「登录页/未就绪（应表达不可信）」——该判定放在 pollEmailUnread（涉及连接态），
+//     纯函数保持无 DOM 依赖。
+// 只读取 DOM 文本与 title，不修改页面、不接触登录态，注入风险极低。
 const EMAIL_UNREAD_PROBE = `(() => {
   try {
     const title = document.title || '';
-    return (${evaluateUnreadProbe.toString()})({ title: title });
+    let domRows = [];
+    let navRows = 0;
+    try {
+      const labels = document.querySelectorAll('[data-navigation-row-label]');
+      navRows = labels.length;
+      for (let i = 0; i < labels.length; i++) {
+        const lb = labels[i];
+        const labelText = (lb.textContent || '').trim();
+        // 向上找共同容器（label 与 value 是同级兄弟，同属一个行容器），最多 4 层
+        let p = lb, valText = null;
+        for (let d = 0; d < 4 && p; d++) {
+          p = p.parentElement;
+          if (!p) break;
+          const v = p.querySelector('[data-navigation-row-trailing-value]');
+          if (v) { valText = (v.textContent || '').trim(); break; }
+        }
+        if (valText === null) continue;
+        domRows.push({ label: labelText, value: valText });
+      }
+    } catch (e) {}
+    // navRows 一并传给纯函数：用于「已进业务页但未读行被隐藏」→ 表达 0（D 分支）。
+    // source 只用于日志溯源（dom / title / zero / none），便于验收时确认走了哪条路径。
+    const value = (${evaluateUnreadProbe.toString()})({ title: title, domRows: domRows, navRows: navRows });
+    let source = 'none';
+    if (domRows.length) { for (let i = 0; i < domRows.length; i++) { var l = String(domRows[i].label || '').replace(/\\s+/g, '').replace(/[（(]\\s*\\d+\\s*[）)]/, ''); if (/未读邮件|未读|未阅读|unread/i.test(l)) { source = 'dom'; break } } }
+    if (source !== 'dom') { source = (typeof value === 'number' && value > 0) ? 'title' : (value === 0 ? 'zero' : 'none') }
+    return { value: value, navRows: navRows, source: source, domRows: domRows.slice(0, 6) };
   } catch (e) { return null; }
 })()`
 
@@ -4202,10 +4233,16 @@ async function pollEmailUnread() {
   emailPollInFlight = true
   try {
     const raw = await wc.executeJavaScript(EMAIL_UNREAD_PROBE, true)
+    // ★ 2026-12-26 探针返回结构化对象 { value, navRows }：
+    //   value  : >=0 的明确未读数 | null（不可信）
+    //   navRows: 页面内导航行数量（>0 = 已进邮箱业务页；0 = 登录页/未就绪）
+    //   旧版/异常时 raw 可能为裸数字或 null，此处统一归一。
+    const probe = (raw && typeof raw === 'object') ? raw : { value: raw, navRows: 0 }
+    const rawVal = probe.value
     // 探针约定：>=0 的整数 = 明确读数；null/undefined/NaN = 不可信（页面未就绪/登录页/无未读标记）
     // 原则「宁可漏报，绝不误报」：不可信时**不得据此通知**。
     // ★ 2026-12-24（需求 1 修复，二轮补强）：区分两种「不可信」，且**两条分支都推连接态**：
-    //   ① 已连接业务页但标题不含未读数 → 明确表达「已连接、0 未读」。
+    //   ① 已连接业务页但读不到未读数 → 明确表达「已连接、0 未读」。
     //   ② 未连接（登录页/无会话）→ web 落到「断开（灰）」态。
     //   ★★ 为什么未连接分支**也必须推送**（真因）：`pushEmailConnectionToWeb()` 原先只在
     //      `mainPageWindow.did-finish-load` 与 `checkEmailLoginState()`（URL 变化）被调；
@@ -4216,23 +4253,34 @@ async function pollEmailUnread() {
     //   ⚠️ 关键安全约束：本分支**只影响显示**（applyEmailUnread 仅刷新未读数/托盘/菜单），
     //      **绝不触碰** emailUnreadSeen / emailNotifiedUnread 这两个通知水位——
     //      否则「先表达 0 再读到真实未读」会被当成"新邮件"误弹（见下方基线说明）。
-    if (raw === null || raw === undefined || raw === '' || !isFinite(Number(raw))) {
-      const connected = isEmailConnected()
+    if (rawVal === null || rawVal === undefined || rawVal === '' || !isFinite(Number(rawVal))) {
+      // ★ 2026-12-26：DOM 探针已带来**权威的「是否在邮箱业务页」信号 navRows**——
+      //   这比 isEmailConnected()（凭残留 Cookie 粗判，不校验过期）可靠得多，故优先用它：
+      //     · navRows > 0 → 导航行已渲染 = 确实在邮箱业务页 → 已连接
+      //     · navRows === 0 → 数据契约不存在 = 登录页/未就绪 → 断开
+      //   这样可根治「启动时凭残留失效 Cookie 误判已连接」+「窗口停在登录页却仍显蓝色」的老问题。
+      //   ⚠ navRows 缺失（旧版探针/异常）时回退 isEmailConnected()，保持向后兼容。
+      const hasNav = (typeof probe.navRows === 'number')
+      const connected = hasNav ? (probe.navRows > 0) : isEmailConnected()
       if (connected) {
-        // 已连接但读不到未读数：unknown=true（web 侧栏会给出可辨识弱提示），未读数表达为 0。
+        // 已连接但读不到未读数（DOM 无「未读」行 + 标题也无未读语义）：
+        //   按 2026-12-26 决策，navRows>0 时纯函数已表达 0；走到这里说明是标题兜底也失败
+        //   的异常态 → unknown=true（web 侧栏给出可辨识弱提示），未读数表达为 0。
         setEmailUnreadKnown(false)
         applyEmailUnread(0)
-        console.log('[Mail] unread probe: 已连接但标题不含未读数 → 明确表达 0（不触碰通知水位）')
+        console.log('[Mail] unread probe: 已连接但未读数不可读 → 明确表达 0（navRows=' + probe.navRows + '，不触碰通知水位）')
       } else {
-        console.log('[Mail] unread probe: 未连接（登录页/无会话）→ 表达断开态（不触碰通知水位）')
+        console.log('[Mail] unread probe: 未连接（登录页/无会话）→ 表达断开态（navRows=' + probe.navRows + '，不触碰通知水位）')
       }
       // 两条分支都推连接态：绕开「URL 不变就不推」的死角，周期性把 web 侧栏纠偏到真实状态。
       pushEmailConnectionToWeb()
       return
     }
-    const count = Math.max(0, Math.floor(Number(raw)))
+    const count = Math.max(0, Math.floor(Number(rawVal)))
     // 读到了可信未读数（含明确 0）→ known=true（web 侧栏回到「已连接（蓝）」无弱提示）。
     setEmailUnreadKnown(true)
+    // 溯源日志：确认本次未读数来自 DOM（主）还是标题（兜底），便于验收核对。
+    console.log('[Mail] unread probe: 读到 ' + count + ' 封未读 | 来源=' + (probe.source || 'unknown') + ' | navRows=' + probe.navRows)
     // 基线：第一次观测只记录，不通知（避免把历史未读当成"新邮件"轰炸）
     if (emailUnreadSeen === null) {
       emailUnreadSeen = count

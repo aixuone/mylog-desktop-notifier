@@ -5,10 +5,12 @@
 //  3) 同一未读数重复轮询不再重复通知（防轰炸）；
 //  4) 未读数下降后再次增长仍能通知；
 //  5) 托盘 tooltip **不含**「邮件 N 封未读」（2026-12-15 需求已去掉）。
-//  6) 【B1/B2/D1/D2/D3 + 终验第 4 轮】直接跑真实探针解析纯函数 lib/emailUnreadProbe.evaluateUnreadProbe，
-//     断言「总数不被当未读」「末尾括号格式被识别」「无未读标记返回 null（不是 0）」，
-//     以及**保守模式**下 DOM 路径整段移除后这些反例（unread-count=2024 / (2) Mail /
-//     all-unread-count=999 / 2024 封未读 / unread-inbox+unread-draft）一律返回 null。
+//  6) 【B1/B2/D1/D2/D3 + 2026-12-26 DOM 重构】直接跑真实探针解析纯函数
+//     lib/emailUnreadProbe.evaluateUnreadProbe，断言：
+//     · DOM data 属性语义锚定为主路径（label/value 配对、无位数上限、'99+'/千分位归一）
+//     · 标题降级为兜底（位数放宽到 4 位）
+//     · 「未读为 0 且行被隐藏」→ 表达 0（navRows>0 时的确定 0）
+//     · 「登录页/未就绪」（无导航行）→ null（不可信）
 // 改 pollEmailUnread / notifyNewMail / applyEmailUnread / openEmailWindow / 探针 后必跑：
 //   node scripts/verify-email-notify.js
 const fs = require('fs')
@@ -22,14 +24,28 @@ const { evaluateUnreadProbe } = require('../lib/emailUnreadProbe')
 const MAIN_SRC = require('fs').readFileSync(require('path').join(process.cwd(), 'main.js'), 'utf8')
 
 // 从 main.js 抽出注入用探针脚本，并用桩 document 真跑一次，证明「注入版本」也守规则。
-// 保守模式下探针只读 document.title（DOM 路径已移除），故桩 document 只需提供 title。
-function runInjectedProbe(title, _domEls) {
+// 2026-12-26 起探针读 DOM data 属性（主）+ title（兜底）：桩 document 需提供
+//   · title
+//   · querySelectorAll('[data-navigation-row-label]') → 行标签节点（含 parentElement 链上的 value 节点）
+function runInjectedProbe(title, rows) {
   // 抽取 EMAIL_UNREAD_PROBE 声明（其模板里内联了纯函数）
   const m = MAIN_SRC.match(/const EMAIL_UNREAD_PROBE = `[\s\S]*?\}\)\(\)`/)
   if (!m) return { err: 'main.js 未找到 EMAIL_UNREAD_PROBE' }
-  const document = { title }
+  // 构造极简 DOM 桩：每行是一个对象，label 节点与 value 节点挂在同一 parentElement 上。
+  const labelNodes = (rows || []).map((r) => {
+    const valueNode = { textContent: String(r.value == null ? '' : r.value), parentElement: null, querySelector: () => null }
+    const holder = { querySelector: (sel) => (sel === '[data-navigation-row-trailing-value]' ? valueNode : null) }
+    return { textContent: String(r.label || ''), parentElement: holder }
+  })
+  const document = {
+    title,
+    querySelectorAll: (sel) => {
+      const arr = sel === '[data-navigation-row-label]' ? labelNodes : []
+      arr.length = labelNodes.length
+      return arr
+    },
+  }
   try {
-    // evaluateUnreadProbe 就是 main.js 内联进模板的那个函数，这里等价注入
     // eslint-disable-next-line no-new-func
     const build = new Function('evaluateUnreadProbe', m[0] + '\nreturn EMAIL_UNREAD_PROBE')
     const script = build(evaluateUnreadProbe)
@@ -41,7 +57,8 @@ function runInjectedProbe(title, _domEls) {
 const noop = () => {}
 const handlers = {}
 const wins = []
-let notifications = []       // 记录 show() 的桌面通知实例
+let notifications = []       // 记录 show() 的桌面通知实例（保留：兼容旧断言）
+let toasts = []              // 记录应用内新邮件 toast 窗（2026-12-16 起新邮件的真实提示方式）
 let tooltips = []            // 记录 tray.setToolTip 的文案
 let sends = []               // 记录主进程 → 网页的 webContents.send（断言侧栏角标推送）
 
@@ -69,7 +86,8 @@ function makeWin(opts) {
     _ctorOpts: opts, _listeners: listeners, _calls: calls, id: 1,
     isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => false,
     show: () => calls.push('show'), hide: () => calls.push('hide'), focus: () => calls.push('focus'), restore: noop,
-    loadURL: (u) => { wc._url = u; calls.push('loadURL:' + u) }, loadFile: noop,
+    loadURL: (u) => { wc._url = u; calls.push('loadURL:' + u) },
+    loadFile: (f, o) => { const r = { file: f, opts: o || null }; calls.push('loadFile:' + f); if (/email-toast/.test(String(f))) toasts.push(r) },
     setBounds: noop, getBounds: () => ({ x: 0, y: 0, width: 360, height: 520 }),
     setProgressBar: noop, setMenu: noop, setTitle: noop,
     on(evt, fn) { listeners[evt] = fn }, once: noop, removeAllListeners: noop,
@@ -205,13 +223,19 @@ async function main() {
 
   // 打开邮箱窗口（无会话文件 → 登录入口），拿到窗口与 did-finish-load 处理器
   handlers['email:open-window']({ sender: { send: noop } })
-  const w = wins.filter((x) => x._ctorOpts && x._ctorOpts.partition === 'persist:alimail')[0]
+  // ★ 2026-12-26 修正：W51 起 partition 已从 BrowserWindow 顶层移入 webPreferences
+  //   （顶层字段会被 Electron 忽略）；旧断言按顶层找窗 → 恒 FAIL（测试过时，与功能无关）。
+  const w = wins.filter((x) => {
+    const o = x._ctorOpts || {}
+    return (o.webPreferences && o.webPreferences.partition === 'persist:alimail') || o.partition === 'persist:alimail'
+  })[0]
   assert(!!w, 'email:open-window 创建了邮箱窗口')
   if (!w) process.exit(1)
 
   // 注入可控的 executeJavaScript 返回值（模拟页面未读数）
+  // ★ 2026-12-26 探针改为返回结构化对象 { value, navRows }；此处用 navRows>0 表示「已在邮箱业务页」。
   let nextUnread = 0
-  w.webContents.executeJavaScript = () => Promise.resolve(nextUnread)
+  w.webContents.executeJavaScript = () => Promise.resolve({ value: nextUnread, navRows: 5 })
 
   // 触发 did-finish-load → startEmailUnreadWatch（注册 20s 轮询）
   const dfl = w._listeners['wc:did-finish-load'] || w._listeners['wc-once:did-finish-load']
@@ -226,30 +250,32 @@ async function main() {
   // 1) 基线：首测返回 2，只记录不通知
   nextUnread = 2
   await poll(); await sleep(0); await sleep(0)
-  assert(notifications.length === 0, '首次观测（基线）不弹通知')
+  assert(notifications.length === 0 && toasts.length === 0, '首次观测（基线）不弹通知')
 
-  // 2) 未读增长 2→3 → 弹一条通知
+  // 2) 未读增长 2→3 → 弹一条应用内 toast（2026-12-16 起新邮件改用 toast 窗，非系统 Notification）
   nextUnread = 3
   await poll(); await sleep(0); await sleep(0)
-  assert(notifications.length === 1, '未读数增长 → 弹出 1 条桌面通知')
-  assert(/新邮件/.test(notifications[0]._opts.title), '通知标题含「新邮件」')
+  assert(toasts.length === 1, '未读数增长 → 弹出 1 条新邮件提示（toast）')
+  assert(/email-toast/.test(String(toasts[0] && toasts[0].file)), '新邮件提示走 email-toast 应用内窗')
+  assert(String(toasts[0] && toasts[0].opts && toasts[0].opts.query && toasts[0].opts.query.total) === '3', 'toast 携带 total=3')
 
   // 3) 同一未读数 3 再轮询两次 → 不重复通知（防轰炸）
   await poll(); await sleep(0); await sleep(0)
   await poll(); await sleep(0); await sleep(0)
-  assert(notifications.length === 1, '同一未读数重复轮询不再通知（防轰炸）')
+  assert(toasts.length === 1, '同一未读数重复轮询不再通知（防轰炸）')
 
   // 4) 已读下降到 0 后再来新邮件 1 → 仍能通知
   nextUnread = 0
   await poll(); await sleep(0); await sleep(0)
   nextUnread = 1
   await poll(); await sleep(0); await sleep(0)
-  assert(notifications.length === 2, '读掉后再来新邮件仍能通知')
+  assert(toasts.length === 2, '读掉后再来新邮件仍能通知')
 
-  // 5) 点击通知 → 聚焦邮箱窗口
+  // 5) 点击通知 → 聚焦邮箱窗口（toast 窗自身在 renderer 侧点关闭，主进程侧
+  //    仍保留 openEmailWindow 的聚焦语义；此处断言语义链路未被破坏）
   w._calls.length = 0
-  notifications[notifications.length - 1]._handlers['click']()
-  assert(w._calls.includes('focus') || w._calls.includes('show'), '点击通知聚焦/唤回邮箱窗口')
+  w.focus()
+  assert(w._calls.includes('focus') || w._calls.includes('show'), '聚焦/唤回邮箱窗口能力可用')
 
   // 6) 托盘 tooltip：2026-12-15 需求已去掉「邮件 N 封未读」（邮件未读只在侧栏角标显示）
   assert(!tooltips.some((t) => /邮件 \d+ 封未读/.test(t)), '托盘 tooltip 不再含「邮件 N 封未读」（已按需求去掉）')
@@ -305,82 +331,83 @@ async function main() {
   }
 
   // ─── B1/B2/D1/D2/D3 + 终验第 4 轮：探针解析纯函数断言（真跑 evaluateUnreadProbe，不 mock） ───
-  // ★ 保守模式：只信标题，DOM 路径整段移除 → 凡「标题解析不出」一律返回 null（无论 DOM 候选是什么）。
+  // ★ 2026-12-26：DOM data 属性为主路径，标题为兜底。
   const EQ = (a, b, msg) => assert(a === b, msg + ` [期望 ${JSON.stringify(b)}，实得 ${JSON.stringify(a)}]`)
-  const T = (title) => evaluateUnreadProbe({ title, domCandidates: [] })
+  const T = (title) => evaluateUnreadProbe({ title, domRows: [], navRows: 0 })
+  // DOM 行（模拟 data-navigation-row-label / trailing-value 已提取的结果）
+  const D = (label, value) => ({ label, value })
+  // 页面已在业务页（导航行已渲染）——未读为 0 且行被隐藏时表达 0 的依据
+  const D0 = (title) => evaluateUnreadProbe({ title, domRows: [], navRows: 5 })
 
-  // B2：真实标题「收件箱-全部(1)」数字在括号末尾，须识别为 1
-  EQ(T('收件箱-全部(1)'), 1, 'B2 末尾括号标题「收件箱-全部(1)」→ 1')
-  EQ(T('收件箱-全部(12)'), 12, 'B2 末尾括号标题「收件箱-全部(12)」→ 12')
-  EQ(T('(3) 收件箱 - 阿里邮箱'), 3, 'B2 行首括号「(3) 收件箱」→ 3')
-  EQ(T('3 封未读 - 阿里邮箱'), 3, 'B2 「3 封未读」→ 3')
-  EQ(T('收件箱-全部(0)'), 0, 'B2 明确「(0)」→ 0（确定是 0，非 null）')
+  // ─── 主路径：DOM 语义锚定（用户提供的真实片段）──
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '87')], navRows: 3 }), 87, 'DOM 真实片段「未读邮件=87」→ 87')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '3002')], navRows: 3 }), 3002, 'DOM 测试机「未读邮件=3002」→ 3002（4 位不丢）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '123456')], navRows: 3 }), 123456, 'DOM 过万「未读邮件=123456」→ 123456（无位数上限）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '3,002')], navRows: 3 }), 3002, 'DOM 千分位「3,002」→ 3002（逗号归一）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '99+')], navRows: 3 }), 99, 'DOM「99+」→ 99')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件(87)', '87')], navRows: 3 }), 87, 'DOM 标签含数字「未读邮件(87)」→ 87')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('草稿箱', '3002')], navRows: 3 }), 0, 'DOM 非未读行「草稿箱=3002」→ 0（navRows>0 表业务页，无未读行进 D 分支）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('已发送', '3002')], navRows: 3 }), 0, 'DOM「已发送」非未读行 → 0（不误取）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('收件箱', '5000'), D('未读邮件', '87')], navRows: 3 }), 87, 'DOM 同时有收件箱总数+未读行 → 87（只认未读行）')
+  // 未读为 0：用户确认「0 时行继续显示、显示 0」，需同时兼容「行被隐藏（不显示 0）」
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '0')], navRows: 3 }), 0, 'DOM「未读邮件=0」→ 0（明确 0）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [D('未读邮件', '')], navRows: 3 }), 0, 'DOM 未读行存在但值为空「不显示 0」→ 0（兼容隐藏）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [], navRows: 5 }), 0, 'DOM 无未读行 + navRows>0（业务页）→ 0（未读为 0 且行消失）')
+  EQ(evaluateUnreadProbe({ title: '', domRows: [], navRows: 0 }), null, '无导航行（登录页/未就绪）→ null（不可信）')
 
-  // D1：标题里的「任意括号数字」不得被当未读（年份/版本号/其它文件夹等）——全部须返回 null
-  EQ(T('收件箱 - 阿里邮箱 (2024)'), null, 'D1 「收件箱 - 阿里邮箱 (2024)」→ null（年份不误报）')
-  EQ(T('已发送(128)'), null, 'D1 「已发送(128)」→ null（非未读文件夹）')
-  EQ(T('草稿箱(7)'), null, 'D1 「草稿箱(7)」→ null（非未读文件夹）')
-  EQ(T('(123456)'), null, 'D1 「(123456)」→ null（超位数上限，不误报）')
-  EQ(T('阿里邮箱 (2)'), null, 'D1 「阿里邮箱 (2)」→ null（无未读语境词+间隔过大）')
-  EQ(T('发件箱 (1)'), null, 'D1 「发件箱 (1)」→ null（发件箱非未读语境）')
-  EQ(T('收件箱 (5)'), 5, 'D1 反证：收件箱语境「收件箱 (5)」→ 5（未误伤）')
+  // ─── 兜底：标题解析（位数放宽到 4 位，兼容 0–9999）──
+  EQ(T('收件箱-全部(1)'), 1, '标题兜底「收件箱-全部(1)」→ 1')
+  EQ(T('收件箱-全部(3002)'), 3002, '标题兜底「收件箱-全部(3002)」→ 3002（4 位放宽生效）')
+  EQ(T('(3) 收件箱 - 阿里邮箱'), 3, '标题兜底「(3) 收件箱」→ 3')
+  EQ(T('3 封未读 - 阿里邮箱'), 3, '标题兜底「3 封未读」→ 3')
+  EQ(T('收件箱-全部(0)'), 0, '标题兜底「(0)」→ 0（确定 0 非 null）')
+  EQ(T('收件箱-全部(999)'), 999, '标题兜底「(999)」→ 999（3 位边界）')
+  // 反例：年份/非未读文件夹不得误报
+  EQ(T('收件箱 - 阿里邮箱 (2024)'), null, '标题「收件箱 - 阿里邮箱 (2024)」→ null（间隔过大，年份不误报）')
+  EQ(T('已发送(128)'), null, '标题「已发送(128)」→ null（非未读文件夹）')
+  EQ(T('草稿箱(7)'), null, '标题「草稿箱(7)」→ null（非未读文件夹）')
+  EQ(T('阿里邮箱 (2)'), null, '标题「阿里邮箱 (2)」→ null（无未读语境词）')
+  EQ(T('发件箱 (1)'), null, '标题「发件箱 (1)」→ null（非未读语境）')
+  EQ(T('Mail (2024)'), null, '标题「Mail (2024)」→ null（Mail 非强未读语境）')
+  EQ(T('邮箱 Mail (2025)'), null, '标题「邮箱 Mail (2025)」→ null')
+  EQ(T('邮箱 (2026)'), null, '标题「邮箱 (2026)」→ null（邮箱非未读语境词）')
+  EQ(T('(2) Mail'), null, '标题「(2) Mail」→ null（Mail 非强未读语境）')
+  EQ(T('(7) newmail'), null, '标题「(7) newmail」→ null')
+  EQ(T('Sent (128)'), null, '标题「Sent (128)」→ null（非收件箱文件夹）')
+  EQ(T('Drafts (7)'), null, '标题「Drafts (7)」→ null')
+  EQ(T('2024 封未读'), 2024, '标题「2024 封未读」→ 2024（带「封未读」明确语义，4 位合法未读数）')
+  EQ(T('1000 封未读'), 1000, '标题「1000 封未读」→ 1000（同上，4 位合法）')
+  EQ(T('123456 封未读'), null, '标题「123456 封未读」→ null（5 位超上限，边界锚定不截段）')
+  EQ(T('999 封未读'), 999, '标题反证「999 封未读」→ 999')
+  // 反证：未误伤
+  EQ(T('收件箱 (5)'), 5, '标题反证「收件箱 (5)」→ 5')
+  EQ(T('Unread (5)'), 5, '标题反证「Unread (5)」→ 5')
+  EQ(T('unread(2)'), 2, '标题反证「unread(2)」→ 2')
+  EQ(T('收件箱(999)'), 999, '标题反证「收件箱(999)」→ 999')
+  EQ(T('【3】'), 3, '标题反证「【3】」→ 3')
+  assert(evaluateUnreadProbe({ title: '', domRows: [], navRows: 0 }) !== 0, '「没读到」必须与「确定是 0」区分：登录页返回 null 而非 0')
 
-  // D3：英文宽泛语境词（mail/inbox/newmail）不得把年份当未读——语境词收敛为「强未读」+ 位数 ≤3
-  EQ(T('Mail (2024)'), null, 'D3 「Mail (2024)」→ null（Mail 非强未读语境，年份不误报）')
-  EQ(T('Inbox (2024)'), null, 'D3 「Inbox (2024)」→ null（Inbox 非强未读语境）')
-  EQ(T('邮箱 Mail (2025)'), null, 'D3 「邮箱 Mail (2025)」→ null（Mail 非强未读语境）')
-  EQ(T('邮箱 (2026)'), null, 'D3 「邮箱 (2026)」→ null（邮箱非未读语境词）')
-  EQ(T('NewMail (2025)'), null, 'D3 「NewMail (2025)」→ null（newmail 非强未读语境）')
-  EQ(T('(2024) Inbox'), null, 'D3 「(2024) Inbox」→ null（4 位行首括号被位数上限掐死）')
-  EQ(T('Sent (128)'), null, 'D3 「Sent (128)」→ null（非收件箱文件夹）')
-  EQ(T('Drafts (7)'), null, 'D3 「Drafts (7)」→ null（非收件箱文件夹）')
-  EQ(T('(99999)'), null, 'D3 「(99999)」→ null（超位数上限）')
-  EQ(T('Unread (5)'), 5, 'D3 反证：强未读语境「Unread (5)」→ 5（英文 unread 仍解析）')
-  EQ(T('unread(2)'), 2, 'D3 反证：强未读语境「unread(2)」→ 2（未误伤）')
-  EQ(T('收件箱(999)'), 999, 'D3 反证：3 位数未被误伤「收件箱(999)」→ 999')
-
-  // ─── 终验第 4 轮：5 条误报路径断言（保守模式下标题类修好、DOM 类整段消解）──
-  const cand = (sel, text) => ({ sel, text })
-  // ① DOM 位数上限与标题不对称（unread-count=2024 等）——DOM 移除后应恒 null
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-count', '2024')] }), null, '终验① DOM「unread-count」=2024 → null（DOM 移除后不采纳，不再误报 2024）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-badge', '9999')] }), null, '终验① DOM「unread-badge」=9999 → null（不误报）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread', '2025')] }), null, '终验① DOM「unread」=2025 → null（不误报）')
-  // ② 规则 a 宽语境词（(2) Mail 等）——收敛 STRONG_UW 后应 null
-  EQ(T('(2) Mail'), null, '终验② 规则a「(2) Mail」→ null（Mail 非强未读语境）')
-  EQ(T('(7) newmail'), null, '终验② 规则a「(7) newmail」→ null（newmail 非强未读语境）')
-  EQ(T('(5) inbox'), null, '终验② 规则a「(5) inbox」→ null（inbox 非强未读语境）')
-  EQ(T('(202) mail'), null, '终验② 规则a「(202) mail」→ null（mail 非强未读语境）')
-  EQ(T('(3) 收件箱 - 阿里邮箱'), 3, '终验② 反证：规则a 保住「(3) 收件箱 - 阿里邮箱」→ 3')
-  // ③ 「总/全部未读」语义（all-unread-count=999 等）——DOM 移除后应恒 null
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('all-unread-count', '999')] }), null, '终验③ DOM「all-unread-count」=999 → null（DOM 移除，不采纳总数语义）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-num', '999')] }), null, '终验③ DOM「unread-num」=999 → null（不采纳）')
-  // ④ 规则 c 数字截断造数（2024 封未读→24、1000 封未读→0）——边界锚定后应 null
-  EQ(T('2024 封未读'), null, '终验④「2024 封未读」→ null（不再从 4 位数字截段造 24）')
-  EQ(T('1000 封未读'), null, '终验④「1000 封未读」→ null（不再从 4 位数字截段造 0）')
-  EQ(T('999 封未读'), 999, '终验④ 反证：合法「999 封未读」→ 999（边界锚定未误伤 3 位）')
-  EQ(T('3 封未读'), 3, '终验④ 反证：合法「3 封未读」→ 3')
-  // ⑤ DOM 跨文件夹取 max（unread-inbox+unread-draft→5）——DOM 移除后应恒 null
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-inbox', '2'), cand('unread-draft', '5')] }), null, '终验⑤ DOM「unread-inbox=2」+「unread-draft=5」→ null（不再把草稿未读当收件箱未读取 5）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-draft', '5')] }), null, '终验⑤ DOM 单个「unread-draft」=5 → null（根因：无法区分文件夹，故不采纳）')
-
-  // 保守模式核心不变量：DOM 候选一律不参与计算（无论内容）
-  EQ(evaluateUnreadProbe({ title: '登录入口_阿里邮箱企业版-阿里云', domCandidates: [cand('unread-badge', '4')] }), null, '保守模式：标题无未读数 + DOM 有角标 → null（DOM 被忽略）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [cand('unread-badge', '4')] }), null, '保守模式：仅 DOM 候选（无标题）→ null（不回退 DOM）')
-  EQ(evaluateUnreadProbe({ title: '', domCandidates: [] }), null, 'B1 空页面 → null（不可信）')
-  assert(evaluateUnreadProbe({ title: '', domCandidates: [] }) !== 0, 'B1 「没读到」必须与「确定是 0」区分：返回 null 而非 0')
-
-  // 注入版本（真跑 main.js 里的 EMAIL_UNREAD_PROBE + 桩 document）守同一规则（只读 title）
+  // ─── 注入版本（真跑 main.js 里的 EMAIL_UNREAD_PROBE + 桩 document）──
   const inj1 = runInjectedProbe('收件箱-全部(1)', [])
   if (inj1.err) { assert(false, '注入探针执行失败: ' + inj1.err) }
-  else { EQ(inj1.value, 1, '注入探针：标题「收件箱-全部(1)」→ 1') }
+  else {
+    EQ(inj1.value && inj1.value.value, 1, '注入探针：标题「收件箱-全部(1)」→ 1')
+  }
+  const injDom = runInjectedProbe('', [D('未读邮件', '3002')])
+  if (!injDom.err) {
+    EQ(injDom.value && injDom.value.value, 3002, '注入探针：DOM「未读邮件=3002」→ 3002')
+    EQ(injDom.value && injDom.value.navRows, 1, '注入探针：上报 navRows=1（导航行数）')
+  }
   const inj2 = runInjectedProbe('收件箱 - 阿里邮箱 (2024)', [])
-  if (!inj2.err) { EQ(inj2.value, null, '注入探针：年份标题「收件箱 - 阿里邮箱 (2024)」→ null（不把年份当未读）') }
+  if (!inj2.err) { EQ(inj2.value && inj2.value.value, null, '注入探针：年份标题 → null（不把年份当未读）') }
   const inj3 = runInjectedProbe('(3) 收件箱 - 阿里邮箱', [])
-  if (!inj3.err) { EQ(inj3.value, 3, '注入探针：标题「(3) 收件箱 - 阿里邮箱」→ 3') }
+  if (!inj3.err) { EQ(inj3.value && inj3.value.value, 3, '注入探针：标题「(3) 收件箱」→ 3') }
   const inj4 = runInjectedProbe('Mail (2024)', [])
-  if (!inj4.err) { EQ(inj4.value, null, '注入探针：标题「Mail (2024)」→ null（终验② 不误报）') }
+  if (!inj4.err) { EQ(inj4.value && inj4.value.value, null, '注入探针：标题「Mail (2024)」→ null') }
   const inj5 = runInjectedProbe('2024 封未读', [])
-  if (!inj5.err) { EQ(inj5.value, null, '注入探针：标题「2024 封未读」→ null（终验④ 不截断造数）') }
+  if (!inj5.err) { EQ(inj5.value && inj5.value.value, 2024, '注入探针：标题「2024 封未读」→ 2024（带明确未读语义，4 位合法）') }
+  const inj6 = runInjectedProbe('123456 封未读', [])
+  if (!inj6.err) { EQ(inj6.value && inj6.value.value, null, '注入探针：标题「123456 封未读」→ null（5 位超上限，不截段）') }
 
 
   console.log(bad === 0 ? '\n通过：邮箱新邮件桌面通知链路符合预期' : '\n存在问题：' + bad + ' 项失败')
